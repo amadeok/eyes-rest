@@ -9,10 +9,10 @@
 # process_path = my_utils.util_.get_path_from_hwd(hwnd)
 # print(f"Process Path: {process_path}")
 
-import my_utils.util_ as ut
+from pyutmisc.processes.psutil_info import processes_with_cmdline
 
 print("proccesses with cmdline:")
-for p in  ut.find_processes_with_cmd_line("alt_tab_alternative"):
+for p in  processes_with_cmdline("alt_tab_alternative"):
     print(p["cmdline"])
 
 # from loge2 import hook, hook_mp

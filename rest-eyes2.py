@@ -12,7 +12,8 @@ import win32api, win32con
 # import keyboard
 import loge2.bg_keyboard  as bg_keyboard
 from  keyboard import press_and_release
-import my_utils.util_ as ut
+from pyutmisc.processes.psutil_info import exe_path_str
+from pyutmisc.windows.foreground import force_foreground
 import settingsManager
 import pystray
 from PIL import Image, ImageDraw
@@ -295,7 +296,7 @@ class EyeRestApp:
         if window.title:
             for k in self.HOOKS.keys():
                 try:
-                    target = window.title.lower() if ".exe" not in k else ut.get_path_from_hwd(window._hWnd)
+                    target = window.title.lower() if ".exe" not in k else exe_path_str(window._hWnd)
                     if k.lower() in target:
                         found = k
                         break
@@ -472,7 +473,7 @@ class EyeRestApp:
         def task():
             if self.was_audio_playing:
                 try:
-                    ut.force_foreground(window._hWnd)
+                    force_foreground(window._hWnd)
                     time.sleep(0.03)
                 except Exception as e:
                     print(f"Error setting fore, {e}")

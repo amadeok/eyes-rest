@@ -16,8 +16,8 @@ import win32file
 import re
 import win32com.client
 import pythoncom
-import my_utils
-import my_utils.util_
+from pyutmisc.core.text import drop_empty_strings, to_list as to_list_2
+from pyutmisc.processes.psutil_info import exe_path_str
 try:
     import pyHook
 except:
@@ -48,8 +48,8 @@ ctx = context()
 
 class pauseHandleAction():
     def __init__(self, press_keys=[], click=False, in_win_title=[], in_exe_path=[],  callbacks=[]) -> None:
-        to_list = my_utils.util_.to_list
-        rem_empty = my_utils.util_.rem_empty_str
+        to_list = to_list_2
+        rem_empty = drop_empty_strings
         self.in_win_title = rem_empty(to_list(in_win_title))
         self.in_exe_path = rem_empty(to_list(in_exe_path))
         self.press_keys = rem_empty(to_list(press_keys))
@@ -64,7 +64,7 @@ class pauseHandleAction():
         
         if need_path:# and len(self.in_exe_path):
             aw = gw.getActiveWindow()
-            path = my_utils.util_.get_path_from_hwd(aw._hWnd) if aw else ""
+            path = exe_path_str(aw._hWnd) if aw else ""
             in_path = any(item in path for item in self.in_exe_path if len(item))
                 
         if need_title:# and len(self.in_win_title):
