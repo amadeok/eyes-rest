@@ -104,7 +104,7 @@ class EyeRestApp:
         self.hook = None
         try:
             from loge2.hook_mp import MouseHookManager
-            self.hook = MouseHookManager(lambda *args: 1, run_on_other_process=1)
+            self.hook = MouseHookManager(lambda *args: 1, run_on_other_process=0)
             self.hook.start()
         except Exception as e:
             print("Failed to import hook", e)
@@ -488,5 +488,9 @@ class EyeRestApp:
 
     
 
+def main():
+    EyeRestApp()
+
+
 if __name__ == "__main__":
-    app = EyeRestApp()
+    main()
