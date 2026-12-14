@@ -45,9 +45,9 @@ Stored in `settings.json` next to the script:
 ### Command line
 
 ```
-python run_rest-eyes2.py                # normal
-python run_rest-eyes2.py --no-sync      # this PC only
-python run_rest-eyes2.py --listen-only  # never start breaks by itself,
+python run_rest_eyes2.py                # normal
+python run_rest_eyes2.py --no-sync      # this PC only
+python run_rest_eyes2.py --listen-only  # never start breaks by itself,
                                         # only mirror breaks from the LAN
 ```
 
@@ -60,12 +60,20 @@ python run_rest-eyes2.py --listen-only  # never start breaks by itself,
 
 ### Troubleshooting
 
-* **"UDP port 50505 is already in use"** — another instance is running. Close
-  it; Windows would otherwise let the stale one swallow all packets.
+* **"UDP port 50505 is already in use"** / **"already running?" popup** — another
+  instance is running. Close it (tray icon → Exit). Windows would otherwise let
+  the stale copy swallow every packet, and the second copy cannot register the
+  hotkey either.
+* **Hotkey does nothing** — either another instance already owns it (the popup
+  says so), or another program has the combo. Pick a different one in the
+  *Sync & Hotkey* box and press Enter.
 * **No peers found** — check that Windows Firewall allows the app on private
   networks, or fill in `peer_ips_var` to bypass multicast.
-* **Hotkey does nothing** — another program owns the combo; the status line
-  warns you. Pick a different one.
+
+Note: the manual hotkey is `Ctrl+Alt+B`, so **Alt is still held down when the
+break appears**. The overlay ignores keys that were already held when it opened,
+otherwise every manual break would cancel itself instantly. Esc/Alt cancel the
+break only when pressed *after* it starts.
 
 ## Self-tests
 

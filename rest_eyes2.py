@@ -88,6 +88,8 @@ class EyeRestApp:
 
         self._sync = None
         self._hk_stop = None
+        self._hotkey_conflict = None
+        self._duplicate_instance = False
         self.tray_icon = None
         self.was_audio_playing = False
         self.unpause_timer = None
@@ -493,8 +495,32 @@ class EyeRestApp:
             if node.can_send():
                 detail += " (sending only)"
             self._set_sync_status(f"⚠️ {detail}")
+            if not node.running():
+                # A bound UDP port is the most reliable "already running" signal:
+                # the second instance cannot listen for breaks either.
+                self._duplicate_instance = True
+                print(f"[sync] {detail}")
+                try:
+                    self.root.after(400, self._show_duplicate_warning)
+                except Exception:
+                    pass
         else:
             self._set_sync_status(f"Listening on {node.group}:{node.port}")
+
+    def _show_duplicate_warning(self):
+        if getattr(self, "_hotkey_dialog_shown", False):
+            return
+        self._hotkey_dialog_shown = True
+        try:
+            messagebox.showwarning(
+                "Eye Rest - already running?",
+                f"Port {self.sync_port_var.get()} is already in use, so this copy cannot "
+                "receive breaks and its hotkey will not work.\n\n"
+                "eye-rest is most likely already running (check the tray icon). "
+                "Close the other instance before starting a new one.",
+            )
+        except Exception:
+            pass
 
     def _set_sync_status(self, text):
         try:
@@ -568,9 +594,34 @@ class EyeRestApp:
             if self._hk_stop is not stop:
                 return          # superseded by a reload; this result is stale
             if stop.is_set():
-                self._schedule_status(f"⚠️ '{combo}' is already in use - pick another hotkey")
+                self._report_hotkey_conflict(combo)
                 return
             time.sleep(0.5)
+
+    def _report_hotkey_conflict(self, combo):
+        """Say loudly that the hotkey is taken -- usually a second instance."""
+        message = (
+            f"Hotkey '{combo}' could not be registered - another program already owns it.\n\n"
+            "Most likely eye-rest is already running (check the tray icon).\n"
+            "Close the other instance, or set a different hotkey in the Sync & Hotkey box."
+        )
+        self._schedule_status(f"⚠️ '{combo}' is taken - see the popup")
+        print(f"[hotkey] {message}")
+        self._hotkey_conflict = combo
+        try:
+            self.root.after(300, lambda: self._show_hotkey_conflict(message))
+        except Exception:
+            pass
+
+    def _show_hotkey_conflict(self, message):
+        """One-shot dialog so a silent hotkey failure cannot be missed."""
+        if getattr(self, "_hotkey_dialog_shown", False):
+            return
+        self._hotkey_dialog_shown = True
+        try:
+            messagebox.showwarning("Eye Rest - hotkey unavailable", message)
+        except Exception:
+            pass
 
     def _schedule_status(self, text):
         """Set the status line from any thread (Tk is not thread-safe)."""
@@ -738,6 +789,14 @@ class EyeRestApp:
         def is_key_pressed(key):
             return bg_keyboard.is_pressed(key)
             return win32api.GetAsyncKeyState(key) & 0x8000 #win32con.VK_ESCAPE # win32con.VK_MENU
+
+        # Keys that are already held when the break appears must not cancel it.
+        # The manual hotkey is ctrl+alt+b, so Alt (and Ctrl) are still down as
+        # the overlay opens -- without this snapshot every manual break would
+        # cancel itself immediately and appear to do nothing.
+        cancel_keys = ("esc", "alt")
+        held_at_start = {key for key in cancel_keys if is_key_pressed(key)}
+
         try:
             while not closed_by_user and (time.time() - start_time) < duration:
                 # A peer that owns this break may end it early.
@@ -746,8 +805,12 @@ class EyeRestApp:
                     on_close()
                     break
                 if not block_input:
-                    if any(is_key_pressed(key) for key in ["esc", "alt"]):
-                        print("canceled by keypress ")
+                    pressed = {key for key in cancel_keys if is_key_pressed(key)}
+                    # A key held since the break started becomes cancellable
+                    # again once it is released and pressed afresh.
+                    held_at_start &= pressed
+                    if pressed - held_at_start:
+                        print(f"canceled by keypress {sorted(pressed - held_at_start)}")
                         on_close()
                         break
                 for root in roots:
