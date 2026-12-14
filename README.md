@@ -1,4 +1,87 @@
 # Eyes rest 0.02
+
 Simple python script to help you rest your eyes.
 
-It will display a blank window in the whole screen and block the mouse and keyboard for 20 seconds every 10 minutes
+It will display a blank window in the whole screen and block the mouse and keyboard for 20 seconds every 10 minutes.
+
+## Two machines, one break
+
+`rest_eyes2.py` can keep several PCs in sync over the local network, so the
+monitor next to you goes black at the same moment as your main screen.
+
+* No server, no config file editing, no fixed IPs required.
+* Any PC can start a break: the timer fires, or you press the hotkey. Every
+  other running instance blacks out too.
+* Breaks are de-duplicated by id, so a break never stacks or fires twice.
+* A PC that boots in the middle of a break joins it for the remaining seconds.
+
+Both machines run the same app; nothing needs to be installed beyond the
+existing requirements (the network layer is stdlib only).
+
+### Hotkey
+
+Default is **`Ctrl+Alt+B`**: shows a black window for the "Manual break"
+duration (default 20 s) and resets the automatic interval, so you do not get a
+second break right after. Change it in the *Sync & Hotkey* section; press
+Enter or click away to re-register. If the combo is already taken by another
+program the status line says so.
+
+There is also **⏱️ Break now** in the window and in the tray menu.
+
+### Settings
+
+Stored in `settings.json` next to the script:
+
+| Key | Meaning |
+| --- | --- |
+| `sync_var` | enable LAN sync |
+| `sync_group_var` / `sync_port_var` | multicast group and UDP port (default `239.255.42.99:50505`) |
+| `peer_ips_var` | optional comma-separated peers, e.g. `192.168.1.194` — use when multicast is filtered |
+| `sync_key_var` | optional shared secret; packets with another key are ignored |
+| `remote_block_var` | whether a break coming from another PC blocks input on this one |
+| `hotkey_var` / `hotkey_enabled_var` | manual break hotkey |
+| `manual_duration_var` | manual break length in seconds |
+
+### Command line
+
+```
+python run_rest-eyes2.py                # normal
+python run_rest-eyes2.py --no-sync      # this PC only
+python run_rest-eyes2.py --listen-only  # never start breaks by itself,
+                                        # only mirror breaks from the LAN
+```
+
+### Behaviour notes
+
+* Pausing suppresses automatic breaks **and** ignores incoming remote breaks.
+* A remote break uses this PC's own `remote_block_var`, not its
+  "Block input during break" setting.
+* The interval restarts from the end of every break (manual or remote).
+
+### Troubleshooting
+
+* **"UDP port 50505 is already in use"** — another instance is running. Close
+  it; Windows would otherwise let the stale one swallow all packets.
+* **No peers found** — check that Windows Firewall allows the app on private
+  networks, or fill in `peer_ips_var` to bypass multicast.
+* **Hotkey does nothing** — another program owns the combo; the status line
+  warns you. Pick a different one.
+
+## Self-tests
+
+```
+python selftest_net_sync.py        # protocol: dedup, secrets, multicast, late join
+python selftest_app.py             # break queue, pause, interval reset
+python selftest_overlay.py         # real overlay shows and cleans up
+python selftest_hotkey.py          # hotkey fires with a real keystroke
+python selftest_hotkey_reload.py   # changing/disabling the hotkey at runtime
+```
+
+Cross-machine helpers (run one here, the other on the peer):
+
+```
+python tools_net_listen.py 40      # print breaks arriving from the LAN
+python tools_net_send.py 3 auto    # broadcast a 3 s break
+```
+
+`rest-eyes.py` is the original single-machine script and is unchanged.
