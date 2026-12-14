@@ -5,3 +5,9 @@ pynput
 pywinstyles
 pycaw
 pystray
+pillow
+pygetwindow
+screeninfo
+loge2
+pyutmisc
+settingsManager

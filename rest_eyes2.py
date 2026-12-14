@@ -17,11 +17,19 @@ from pyutmisc.windows.foreground import force_foreground
 import settingsManager
 import pystray
 from PIL import Image, ImageDraw
+import net_sync
 
 # Configuration
 # POP_UP_EVERY = 10 * 60
 # POP_UP_DURATION = 20
 CHECK_INTERVAL = 1
+
+SETTINGS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "settings.json")
+
+
+def _settings_path_override():
+    """Allow tests to redirect settings away from the real config file."""
+    return os.environ.get("EYE_REST_SETTINGS")
 
 
 class EyeRestApp:
@@ -49,7 +57,7 @@ class EyeRestApp:
     def auto_resume_minutes(self):
         return self.resume_var.get()
     
-    def __init__(self):
+    def __init__(self, sync_default=None, listen_only=False):
         self.paused = False
         self.pause_start_time = None
 
@@ -60,10 +68,33 @@ class EyeRestApp:
         self.popup_count = 0
         self.session_start = time.time()
         self.total_break_time = 0
+        # When True the scheduler never starts breaks on its own; it only shows
+        # what arrives from the network (useful for a secondary PC).
+        self.listen_only = bool(listen_only)
+
+        # --- break coordination (shared between the UI, hotkey and network) ---
+        # Only the main loop thread ever shows or closes an overlay.  Everything
+        # else just drops a request here and wakes the loop up.
+        self.popup_shown = threading.Event()
+        self._break_lock = threading.Lock()
+        self._pending_break = None
+        self._break_active = False
+        self._current_break = None
+        self._current_break_id = None
+        self._end_break_id = None
+        self._wake = threading.Event()
+        self._stopping = threading.Event()
+        self._manual_duration = 20.0
+
+        self._sync = None
+        self._hk_stop = None
+        self.tray_icon = None
+        self.was_audio_playing = False
+        self.unpause_timer = None
         
         self.root = tk.Tk()
         self.root.title("👁️ Eye Rest Reminder")
-        self.root.geometry("400x600")
+        self.root.geometry("430x700")
         self.root.configure(bg="#2b2b2b")
         self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
         
@@ -75,22 +106,93 @@ class EyeRestApp:
         self.duration_var = tk.IntVar(value=20)
         self.resume_var = tk.IntVar(value=0)
 
+        # LAN sync
+        self.sync_var = tk.BooleanVar(value=True if sync_default is None else bool(sync_default))
+        self.remote_block_var = tk.BooleanVar(value=True)
+        self.sync_group_var = tk.StringVar(value=net_sync.DEFAULT_GROUP)
+        self.sync_port_var = tk.IntVar(value=net_sync.DEFAULT_PORT)
+        self.peer_ips_var = tk.StringVar(value="")
+        self.sync_key_var = tk.StringVar(value="")
+
+        # manual break hotkey
+        self.hotkey_enabled_var = tk.BooleanVar(value=True)
+        self.hotkey_var = tk.StringVar(value="ctrl+alt+b")
+        self.manual_duration_var = tk.IntVar(value=20)
+
         def task(*args): self.last_popup_time = time.time()
         self.interval_var.trace_add("write", task)
 
-        self.settings_man = settingsManager.SettingsManager(defaults={"ignore_procs", "block_var", "interval_var", 
-                                                                       "duration_var", "resume_var"}, target=self)
+        # Plain-Python mirrors of the Tk variables.  Background threads (the
+        # hotkey listener, the network receiver) must never call .get() on a
+        # tk.Variable, so they read these instead.
+        self._auto_duration = 20.0
+        self._manual_duration = 20.0
+        self._remote_block = True
+        self._sync_enabled = True
+        self._interval_seconds = 600.0
+        self._block_input_wanted = False
+        self._beep_wanted = True
+
+        def sync_auto(*_):
+            try: self._auto_duration = max(1.0, float(self.duration_var.get()))
+            except Exception: pass
+
+        def sync_manual(*_):
+            try: self._manual_duration = max(1.0, float(self.manual_duration_var.get()))
+            except Exception: pass
+
+        def sync_remote_block(*_):
+            try: self._remote_block = bool(self.remote_block_var.get())
+            except Exception: pass
+
+        def sync_enabled(*_):
+            try: self._sync_enabled = bool(self.sync_var.get())
+            except Exception: pass
+
+        def sync_interval(*_):
+            try: self._interval_seconds = max(0.5, float(self.interval_var.get())) * 60
+            except Exception: pass
+
+        def sync_block(*_):
+            try: self._block_input_wanted = bool(self.block_var.get())
+            except Exception: pass
+
+        def sync_beep(*_):
+            try: self._beep_wanted = bool(self.beep_var.get())
+            except Exception: pass
+
+        self.duration_var.trace_add("write", sync_auto)
+        self.manual_duration_var.trace_add("write", sync_manual)
+        self.remote_block_var.trace_add("write", sync_remote_block)
+        self.sync_var.trace_add("write", sync_enabled)
+        self.interval_var.trace_add("write", sync_interval)
+        self.block_var.trace_add("write", sync_block)
+        self.beep_var.trace_add("write", sync_beep)
+        sync_auto(); sync_manual(); sync_remote_block(); sync_enabled()
+        sync_interval(); sync_block(); sync_beep()
+
+        self.settings_man = settingsManager.SettingsManager(
+            filename=_settings_path_override() or SETTINGS_PATH,
+            defaults={"ignore_procs", "block_var", "beep_var", "interval_var", "duration_var", "resume_var",
+                      "sync_var", "remote_block_var", "sync_group_var", "sync_port_var", "peer_ips_var",
+                      "sync_key_var", "hotkey_enabled_var", "hotkey_var", "manual_duration_var"},
+            target=self)
+        # Patch before loading: loading touches the Tk variables, which
+        # schedules a debounced save, and that timer must already be the
+        # thread-safe version.
+        self._install_threadsafe_save()
         self.settings_man.load_settings()
-        self.last_popup_time = time.time() - self.pop_up_every + 5
+        # Start the interval from "now": the old `- pop_up_every + 5` made the
+        # app break 5 s after launch, which (now that breaks are broadcast)
+        # would black out every PC on the LAN whenever the app was started.
+        self.last_popup_time = time.time()
 
         self._create_widgets()
         self.center_window()
         
         self.HOOKS = {elem: (self.media_prehook_action, self.media_posthook_action) for elem in ["- mpv", "msedge.exe"]}
         threading.Thread(target=self._main_loop, daemon=True).start()
-        threading.Thread(target=self._update_display, daemon=True).start()
-        self.was_audio_playing = False
-        self.unpause_timer = None
+        self.root.after(0, self._update_display)
         
         def task(e):
             return
@@ -108,9 +210,21 @@ class EyeRestApp:
             self.hook.start()
         except Exception as e:
             print("Failed to import hook", e)
-        self.popup_shown = threading.Event()
         self._setup_tray()
+        self._start_sync()
+        self._start_hotkeys()
+        self.root.after(200, self._initial_focus)
         self.root.mainloop()
+
+    def _initial_focus(self):
+        """Show the sync/hotkey status once things have settled."""
+        if self._sync is not None and self._sync.last_error:
+            self._schedule_status(f"⚠️ {self._sync.last_error}")
+        elif not self.sync_var.get():
+            self._schedule_status("Sync disabled - breaks stay on this PC")
+        else:
+            self._schedule_status(f"Listening on {net_sync.DEFAULT_GROUP}:{self.sync_port_var.get()}"
+                                  f" · hotkey {self.hotkey_var.get()}")
 
     
 
@@ -139,7 +253,6 @@ class EyeRestApp:
     @property
     def block_input(self):
         return self.block_var.get()
-        
     def load_settings(self):
         defaults = {"popup_interval": 600, "popup_duration": 20, "auto_resume_minutes": 30, 
                    "block_input": True, "beep_warning": True}
@@ -162,11 +275,11 @@ class EyeRestApp:
         
         # Header
         tk.Label(self.root, text="👁️ Eye Rest Reminder", font=("Arial", 16, "bold"),
-                bg=colors["bg"], fg=colors["fg"]).pack(pady=10)
+                bg=colors["bg"], fg=colors["fg"]).pack(pady=(10, 4))
         
         # Status Frame
         status_frame = tk.Frame(self.root, bg=colors["bg"])
-        status_frame.pack(pady=10, fill="x", padx=20)
+        status_frame.pack(pady=(0, 6), fill="x", padx=20)
         
         self.status_label = tk.Label(status_frame, text="Status: Active", font=("Arial", 12),
                                      bg=colors["bg"], fg="#4CAF50")
@@ -174,38 +287,42 @@ class EyeRestApp:
         
         self.time_label = tk.Label(status_frame, text="Next break: --:--", font=("Arial", 14, "bold"),
                                    bg=colors["bg"], fg=colors["fg"])
-        self.time_label.pack(pady=5)
+        self.time_label.pack(pady=2)
+
+        self.peers_label = tk.Label(status_frame, text="Peers: --", font=("Arial", 9),
+                                    bg=colors["bg"], fg="#9e9e9e")
+        self.peers_label.pack()
         
-        ttk.Separator(self.root, orient='horizontal').pack(fill='x', pady=10, padx=20)
+        ttk.Separator(self.root, orient='horizontal').pack(fill='x', pady=6, padx=20)
         
         # Settings Frame
         settings_frame = tk.LabelFrame(self.root, text="⚙️ Settings", font=("Arial", 11, "bold"),
-                                       bg=colors["bg"], fg=colors["fg"], padx=15, pady=10)
-        settings_frame.pack(pady=10, fill="x", padx=20)
+                                       bg=colors["bg"], fg=colors["fg"], padx=15, pady=6)
+        settings_frame.pack(pady=6, fill="x", padx=20)
         
 
 
         # Popup Interval
         tk.Label(settings_frame, text="Popup Interval (minutes):", font=("Arial", 10),
-                bg=colors["bg"], fg=colors["fg"]).grid(row=0, column=0, sticky="w", pady=5)
+                bg=colors["bg"], fg=colors["fg"]).grid(row=0, column=0, sticky="w", pady=3)
 
         interval_entry = tk.Entry(settings_frame, textvariable=self.interval_var, width=10,
                                   bg=colors["entry_bg"], fg=colors["fg"])
-        interval_entry.grid(row=0, column=1, padx=10, pady=5)
+        interval_entry.grid(row=0, column=1, padx=10, pady=3)
         
         # Popup Duration
         tk.Label(settings_frame, text="Popup Duration (seconds):", font=("Arial", 10),
-                bg=colors["bg"], fg=colors["fg"]).grid(row=1, column=0, sticky="w", pady=5)
+                bg=colors["bg"], fg=colors["fg"]).grid(row=1, column=0, sticky="w", pady=3)
         duration_entry = tk.Entry(settings_frame, textvariable=self.duration_var, width=10,
                                   bg=colors["entry_bg"], fg=colors["fg"])
-        duration_entry.grid(row=1, column=1, padx=10, pady=5)
+        duration_entry.grid(row=1, column=1, padx=10, pady=3)
         
         # Auto Resume
         tk.Label(settings_frame, text="Auto-resume (minutes, 0=off):", font=("Arial", 10),
-                bg=colors["bg"], fg=colors["fg"]).grid(row=2, column=0, sticky="w", pady=5)
+                bg=colors["bg"], fg=colors["fg"]).grid(row=2, column=0, sticky="w", pady=3)
         resume_entry = tk.Entry(settings_frame, textvariable=self.resume_var, width=10,
                                 bg=colors["entry_bg"], fg=colors["fg"])
-        resume_entry.grid(row=2, column=1, padx=10, pady=5)
+        resume_entry.grid(row=2, column=1, padx=10, pady=3)
         
         # # Checkboxes
         # self.block_var.set(self.settings["block_input"])
@@ -213,37 +330,310 @@ class EyeRestApp:
         
         tk.Checkbutton(settings_frame, text="Block input during break", variable=self.block_var,
                       bg=colors["bg"], fg=colors["fg"], selectcolor=colors["bg"]).grid(
-                      row=3, column=0, columnspan=2, sticky="w", pady=5)
+                      row=3, column=0, columnspan=2, sticky="w", pady=2)
         
         tk.Checkbutton(settings_frame, text="Beep warning before popup", variable=self.beep_var,
                       bg=colors["bg"], fg=colors["fg"], selectcolor=colors["bg"]).grid(
-                      row=4, column=0, columnspan=2, sticky="w", pady=5)
+                      row=4, column=0, columnspan=2, sticky="w", pady=2)
+
+        # ---------------------------------------------------------- LAN sync
+        sync_frame = tk.LabelFrame(self.root, text="🌐 Sync & Hotkey", font=("Arial", 11, "bold"),
+                                   bg=colors["bg"], fg=colors["fg"], padx=15, pady=6)
+        sync_frame.pack(pady=6, fill="x", padx=20)
+
+        tk.Checkbutton(sync_frame, text="Sync breaks across LAN", variable=self.sync_var,
+                      bg=colors["bg"], fg=colors["fg"], selectcolor=colors["bg"],
+                      command=self._apply_sync_settings).grid(row=0, column=0, sticky="w", pady=2)
+
+        tk.Checkbutton(sync_frame, text="Block input on remote breaks", variable=self.remote_block_var,
+                      bg=colors["bg"], fg=colors["fg"], selectcolor=colors["bg"]).grid(
+                      row=0, column=1, sticky="w", pady=2, padx=(10, 0))
+
+        tk.Label(sync_frame, text="Hotkey:", font=("Arial", 10),
+                bg=colors["bg"], fg=colors["fg"]).grid(row=1, column=0, sticky="w", pady=3)
+        hotkey_row = tk.Frame(sync_frame, bg=colors["bg"])
+        hotkey_row.grid(row=1, column=1, sticky="w", pady=3)
+        hotkey_entry = tk.Entry(hotkey_row, textvariable=self.hotkey_var, width=12,
+                                bg=colors["entry_bg"], fg=colors["fg"])
+        hotkey_entry.pack(side="left")
+        hotkey_entry.bind("<Return>", self.reload_hotkeys)
+        hotkey_entry.bind("<FocusOut>", self.reload_hotkeys)
+        tk.Checkbutton(hotkey_row, text="on", variable=self.hotkey_enabled_var,
+                      bg=colors["bg"], fg=colors["fg"], selectcolor=colors["bg"],
+                      command=self.reload_hotkeys).pack(side="left", padx=(6, 0))
+
+        tk.Label(sync_frame, text="Manual break (seconds):", font=("Arial", 10),
+                bg=colors["bg"], fg=colors["fg"]).grid(row=2, column=0, sticky="w", pady=3)
+        tk.Entry(sync_frame, textvariable=self.manual_duration_var, width=12,
+                 bg=colors["entry_bg"], fg=colors["fg"]).grid(row=2, column=1, sticky="w", padx=10, pady=3)
+
+        tk.Label(sync_frame, text="Peer IPs (optional):", font=("Arial", 10),
+                bg=colors["bg"], fg=colors["fg"]).grid(row=3, column=0, sticky="w", pady=3)
+        tk.Entry(sync_frame, textvariable=self.peer_ips_var, width=12,
+                 bg=colors["entry_bg"], fg=colors["fg"]).grid(row=3, column=1, sticky="w", padx=10, pady=3)
+
+        tk.Label(sync_frame, text="Shared key (optional):", font=("Arial", 10),
+                bg=colors["bg"], fg=colors["fg"]).grid(row=4, column=0, sticky="w", pady=3)
+        key_row = tk.Frame(sync_frame, bg=colors["bg"])
+        key_row.grid(row=4, column=1, sticky="w", pady=3)
+        tk.Entry(key_row, textvariable=self.sync_key_var, width=8, show="*",
+                 bg=colors["entry_bg"], fg=colors["fg"]).pack(side="left")
+        tk.Button(key_row, text="Apply", command=self._apply_sync_settings, font=("Arial", 8),
+                  bg=colors["btn_bg"], fg=colors["fg"], padx=6).pack(side="left", padx=(6, 0))
+
+        self.sync_status_label = tk.Label(sync_frame, text="", font=("Arial", 8),
+                                          bg=colors["bg"], fg="#9e9e9e", anchor="w", justify="left")
+        self.sync_status_label.grid(row=5, column=0, columnspan=2, sticky="w", pady=(2, 0))
         
         
-        ttk.Separator(self.root, orient='horizontal').pack(fill='x', pady=10, padx=20)
+        ttk.Separator(self.root, orient='horizontal').pack(fill='x', pady=6, padx=20)
         
         # Control Buttons Frame
         btn_frame = tk.Frame(self.root, bg=colors["bg"])
-        btn_frame.pack(pady=10)
+        btn_frame.pack(pady=6)
         
         self.pause_btn = tk.Button(btn_frame, text="⏸️ Pause", command=self.toggle_pause,
-                                  font=("Arial", 11), bg=colors["btn_bg"], fg=colors["fg"], width=12)
-        self.pause_btn.pack(side="left", padx=5)
+                                  font=("Arial", 11), bg=colors["btn_bg"], fg=colors["fg"], width=11)
+        self.pause_btn.pack(side="left", padx=4)
+
+        tk.Button(btn_frame, text="⏱️ Break now", command=self.break_now,
+                 font=("Arial", 11), bg=colors["btn_bg"], fg=colors["fg"], width=11).pack(side="left", padx=4)
         
         tk.Button(btn_frame, text="📊 Stats", command=self.open_stats,
-                 font=("Arial", 11), bg=colors["btn_bg"], fg=colors["fg"], width=12).pack(side="left", padx=5)
+                 font=("Arial", 11), bg=colors["btn_bg"], fg=colors["fg"], width=9).pack(side="left", padx=4)
         
-        ttk.Separator(self.root, orient='horizontal').pack(fill='x', pady=10, padx=20)
+        ttk.Separator(self.root, orient='horizontal').pack(fill='x', pady=6, padx=20)
         
         # Tips
-        info = tk.Label(self.root, text="💡 Tips:\n• Press 'p' to pause/resume\n• Press 'b' to toggle input blocking",
-                       font=("Arial", 9), bg=colors["bg"], fg=colors["fg"], justify="left")
-        info.pack(pady=10, fill="both", expand=True, padx=20)
+        self.tips_label = tk.Label(self.root, text=self._tips_text(),
+                                   font=("Arial", 9), bg=colors["bg"], fg=colors["fg"], justify="left")
+        self.tips_label.pack(pady=4, fill="x", padx=20)
         
         # Version
-        tk.Label(self.root, text="v2.0", font=("Arial", 8), bg=colors["bg"], fg="gray").pack(side="bottom", pady=5)
+        tk.Label(self.root, text="v2.1", font=("Arial", 8), bg=colors["bg"], fg="gray").pack(side="bottom", pady=4)
         pywinstyles.apply_style( self.root, "dark")
 
+    # ------------------------------------------------------------------ sync
+
+    def _install_threadsafe_save(self):
+        """Route settings writes through the Tk thread.
+
+        SettingsManager saves from a ``threading.Timer`` thread, but every value
+        it reads lives in a ``tk.Variable``.  Reading those off the Tk thread
+        raises "main thread is not in main loop" and loses the write, so marshal
+        the actual save onto the UI thread.
+        """
+        manager = self.settings_man
+        original_save = manager.save_settings
+
+        def save_on_ui_thread():
+            if threading.current_thread() is threading.main_thread():
+                original_save()
+                return
+            try:
+                self.root.after(0, self._safe_save)
+            except Exception:
+                pass
+
+        manager.save_settings = save_on_ui_thread
+
+    def _safe_save(self):
+        try:
+            self.settings_man.save_settings()
+        except Exception as e:
+            print(f"[settings] save failed: {e}")
+
+    def _flush_settings(self):
+        """Persist pending changes right now (used on exit)."""
+        try:
+            self.settings_man.cancel_save()
+            self.settings_man.save_settings()
+        except Exception as e:
+            print(f"[settings] flush failed: {e}")
+
+    def _start_sync(self):
+        """Start the LAN node on launch (deferred so the UI exists first)."""
+        self._apply_sync_settings()
+
+    def _tips_text(self):
+        if self.hotkey_enabled_var.get() and self.hotkey_var.get().strip():
+            return f"💡 {self.hotkey_var.get()} = break now   •   tray menu: Break / Pause"
+        return "💡 Tray menu: Break now / Pause"
+
+    def _apply_sync_settings(self):
+        """(Re)start the LAN node using the current settings."""
+        if self._sync is not None:
+            self._sync.stop()
+            self._sync = None
+
+        if not self.sync_var.get():
+            self._set_sync_status("Sync disabled")
+            return
+
+        peers = [p for p in str(self.peer_ips_var.get() or "").replace(";", ",").split(",") if p.strip()]
+        try:
+            port = int(self.sync_port_var.get())
+        except Exception:
+            self._set_sync_status("⚠️ invalid port")
+            return
+
+        node = net_sync.SyncNode(
+            on_break=self._on_remote_break,
+            on_end=self._on_remote_end,
+            state_provider=self._sync_state,
+            group=str(self.sync_group_var.get() or net_sync.DEFAULT_GROUP).strip(),
+            port=port,
+            peers=peers,
+            secret=str(self.sync_key_var.get() or "").strip(),
+        )
+        node.start()
+        self._sync = node
+        if node.last_error:
+            detail = node.last_error
+            if node.can_send():
+                detail += " (sending only)"
+            self._set_sync_status(f"⚠️ {detail}")
+        else:
+            self._set_sync_status(f"Listening on {node.group}:{node.port}")
+
+    def _set_sync_status(self, text):
+        try:
+            self.sync_status_label.config(text=text)
+        except Exception:
+            pass
+
+    def _sync_state(self):
+        """Payload for the presence heartbeat (called from the sync thread)."""
+        current = self._current_break
+        remaining = 0.0
+        break_id = None
+        if current:
+            remaining = max(0.0, current["until"] - time.time())
+            break_id = current["id"]
+        return {
+            "paused": self.paused,
+            "rem": max(0.0, self._interval_seconds - (time.time() - self.last_popup_time)),
+            "bid": break_id,
+            "rem_break": remaining,
+        }
+
+    def _on_remote_break(self, duration, kind, break_id, host):
+        """Network thread: queue a break, never touch Tk from here."""
+        if self.paused:
+            print(f"[sync] ignoring break from {host} (paused)")
+            return
+        if self.request_break(duration, "remote", break_id):
+            print(f"[sync] break from {host}: {duration:.0f}s")
+
+    def _on_remote_end(self, break_id):
+        # Read by the main loop while an overlay is showing.
+        with self._break_lock:
+            if break_id and break_id == self._current_break_id:
+                self._end_break_id = break_id
+
+    # --------------------------------------------------------------- hotkeys
+
+    def _start_hotkeys(self):
+        if not self.hotkey_enabled_var.get():
+            return
+        combo = str(self.hotkey_var.get() or "").strip()
+        if not combo:
+            return
+        try:
+            from loge2 import start_hotkeys_thread
+            from multiprocessing import Event as MpEvent
+        except Exception as e:
+            self._schedule_status(f"⚠️ hotkey unavailable: {e}")
+            return
+
+        stop = MpEvent()
+        self._hk_stop = stop
+        try:
+            self._hk_thread = start_hotkeys_thread(
+                {combo: [self._hotkey_break_now]},
+                use_system_hotkey=True,
+                stop_event=stop,
+                tap_timeout=0.3,
+            )
+        except Exception as e:
+            self._schedule_status(f"⚠️ hotkey '{combo}' failed: {e}")
+            return
+        threading.Thread(target=self._watch_hotkeys, args=(combo, stop), daemon=True).start()
+
+    def _watch_hotkeys(self, combo, stop):
+        """loge2 sets the stop event when registration fails; surface that."""
+        # Give registration a moment to settle before declaring failure.
+        time.sleep(1.5)
+        while not self._stopping.is_set():
+            if self._hk_stop is not stop:
+                return          # superseded by a reload; this result is stale
+            if stop.is_set():
+                self._schedule_status(f"⚠️ '{combo}' is already in use - pick another hotkey")
+                return
+            time.sleep(0.5)
+
+    def _schedule_status(self, text):
+        """Set the status line from any thread (Tk is not thread-safe)."""
+        def apply():
+            try:
+                self.sync_status_label.config(text=text, fg="#FF9800")
+            except Exception:
+                pass
+        try:
+            self.root.after(0, apply)
+        except Exception:
+            pass
+
+    def _manual_break_duration(self):
+        try:
+            value = float(self.manual_duration_var.get())
+            return max(1.0, value)
+        except Exception:
+            return self._manual_duration
+
+    def _hotkey_break_now(self):
+        """Hotkey thread: queue a manual break."""
+        self.request_break(self._manual_break_duration(), "manual")
+
+    def break_now(self):
+        self.request_break(self._manual_break_duration(), "manual")
+
+    def reload_hotkeys(self, event=None):
+        """Re-register the hotkey (bound to Enter / focus-out on its entry)."""
+        self._stop_hotkeys()
+        self._start_hotkeys()
+        try:
+            self.tips_label.config(text=self._tips_text())
+        except Exception:
+            pass
+
+    def _stop_hotkeys(self):
+        stop, self._hk_stop = self._hk_stop, None
+        if stop is not None:
+            try:
+                stop.set()
+            except Exception:
+                pass
+        # system_hotkey releases the binding on its own thread; give it a
+        # moment so an immediate re-register does not fail as "in use".
+        thread = getattr(self, "_hk_thread", None)
+        if thread is not None:
+            try:
+                thread.join(timeout=1.5)
+            except Exception:
+                pass
+        time.sleep(0.3)
+
+    # ----------------------------------------------------------- break queue
+
+    def request_break(self, duration, kind="manual", break_id=None):
+        """Ask the main loop for a break.  Safe from any thread."""
+        with self._break_lock:
+            if self._break_active or self._pending_break is not None:
+                return False
+            self._pending_break = (float(duration), kind, break_id)
+        self._wake.set()
+        return True
 
     def toggle_pause(self):
         self.paused = not self.paused
@@ -252,6 +642,12 @@ class EyeRestApp:
         self.pause_btn.config(text="▶️ Resume" if self.paused else "⏸️ Pause")
         if not self.paused and self.auto_unpause_timer:
             self.auto_unpause_timer.cancel()
+
+    def toggle_pause_from_tray(self):
+        self.root.after(0, self.toggle_pause)
+
+    def break_now_from_tray(self):
+        self.root.after(0, self.break_now)
 
     def open_stats(self):
         win = tk.Toplevel(self.root)
@@ -290,13 +686,18 @@ class EyeRestApp:
         y = (self.root.winfo_screenheight() - self.root.winfo_height()) // 2
         self.root.geometry(f"+{x}+{y}")
 
-    def show_popup(self, window):
+    def show_popup(self, window, duration=None, block_input=None):
         found = None
         self.popup_shown.set()
-        if window.title:
+        if block_input is None:
+            block_input = self._block_input_wanted
+        if duration is None:
+            duration = self._auto_duration
+        title = getattr(window, "title", None) or ""
+        if title:
             for k in self.HOOKS.keys():
                 try:
-                    target = window.title.lower() if ".exe" not in k else exe_path_str(window._hWnd)
+                    target = title.lower() if ".exe" not in k else exe_path_str(window._hWnd)
                     if k.lower() in target:
                         found = k
                         break
@@ -315,7 +716,7 @@ class EyeRestApp:
             self.popup_shown.clear()
             nonlocal closed_by_user
             closed_by_user = True
-            if post_hook:
+            if post_hook and window is not None:
                 post_hook(window)
             for r in roots:
                 try: r.destroy()
@@ -331,15 +732,20 @@ class EyeRestApp:
                     ).pack(expand=True)
             roots.append(root)
         
-        if self.block_input:
+        if block_input:
             self._block_input()
         
         def is_key_pressed(key):
             return bg_keyboard.is_pressed(key)
             return win32api.GetAsyncKeyState(key) & 0x8000 #win32con.VK_ESCAPE # win32con.VK_MENU
         try:
-            while not closed_by_user and (time.time() - start_time) < self.duration_var.get():
-                if not self.block_input:
+            while not closed_by_user and (time.time() - start_time) < duration:
+                # A peer that owns this break may end it early.
+                if self._end_break_id and self._end_break_id == self._current_break_id:
+                    print("break ended by peer")
+                    on_close()
+                    break
+                if not block_input:
                     if any(is_key_pressed(key) for key in ["esc", "alt"]):
                         print("canceled by keypress ")
                         on_close()
@@ -352,61 +758,141 @@ class EyeRestApp:
             pass
         finally:
             self.popup_shown.clear()
-            if self.block_input:
+            if block_input:
                 self.unblock_input()
-            if not closed_by_user and post_hook:
+            if not closed_by_user and post_hook and window is not None:
                 post_hook(window)
             for root in roots:
                 try: root.destroy()
                 except: pass
 
+    def _run_break(self, duration, kind="auto", break_id=None):
+        """Show one break and keep local/remote state consistent."""
+        try:
+            duration = max(1.0, float(duration))
+        except Exception:
+            duration = 20.0
+
+        broadcast = kind in ("auto", "manual")
+        if broadcast and self._sync is not None:
+            try:
+                break_id = self._sync.announce_break(duration, kind, break_id)
+            except Exception as e:
+                print(f"[sync] announce failed: {e}")
+
+        self._end_break_id = None
+        self._current_break_id = break_id
+        self._current_break = {"id": break_id, "until": time.time() + duration, "kind": kind}
+        self.last_popup_time = time.time()
+        self.popup_count += 1
+        self.total_break_time += duration
+
+        block_input = self._remote_block if kind == "remote" else self._block_input_wanted
+        try:
+            self.show_popup(gw.getActiveWindow(), duration=duration, block_input=block_input)
+        except Exception as e:
+            print(f"Error: {e}")
+        finally:
+            self._current_break = None
+            self._current_break_id = None
+            self._end_break_id = None
+            if broadcast and self._sync is not None and break_id:
+                try:
+                    self._sync.announce_end(break_id)
+                except Exception:
+                    pass
+
     def _main_loop(self):
         beep_scheduled = False
-        while True:
-            if self.paused:
-                time.sleep(CHECK_INTERVAL)
+        while not self._stopping.is_set():
+            # Woken immediately by hotkey / remote break / button, otherwise
+            # re-checked every CHECK_INTERVAL seconds.
+            self._wake.wait(CHECK_INTERVAL)
+            self._wake.clear()
+            if self._stopping.is_set():
+                break
+
+            with self._break_lock:
+                pending = self._pending_break
+                self._pending_break = None
+                if pending is not None:
+                    self._break_active = True
+
+            if pending is not None:
+                try:
+                    self._run_break(*pending)
+                finally:
+                    with self._break_lock:
+                        self._break_active = False
+                beep_scheduled = False
+                continue
+
+            if self.paused or self.listen_only:
                 continue
             
             now = time.time()
-            if now - self.last_popup_time >= self.pop_up_every:
+            interval = self._interval_seconds
+            if now - self.last_popup_time >= interval:
+                with self._break_lock:
+                    if self._break_active:
+                        continue
+                    self._break_active = True
                 try:
-                    self.show_popup(gw.getActiveWindow())
-                    self.last_popup_time = now
-                    self.popup_count += 1
-                    self.total_break_time += self.duration_var.get()
-                    beep_scheduled = False
-                except Exception as e:
-                    print(f"Error: {e}")
-            elif self.settings["beep_warning"] and not beep_scheduled and 1 < (self.pop_up_every - (now - self.last_popup_time)) <= 5:
+                    self._run_break(self._auto_duration, "auto")
+                finally:
+                    with self._break_lock:
+                        self._break_active = False
+                beep_scheduled = False
+            elif self._beep_wanted and not beep_scheduled and 1 < (interval - (now - self.last_popup_time)) <= 5:
                 beep_scheduled = True
                 for _ in range(3):
                     winsound.Beep(800, 300)
                     time.sleep(0.2)
-            time.sleep(CHECK_INTERVAL)
 
     def _update_display(self):
-        while True:
-            try:
-                if self.root.winfo_exists():
-                    if self.paused:
-                        remaining = self.get_time_until_auto_unpause()
-                        if remaining and remaining > 0:
-                            # Show auto-resume countdown
-                            mins = int(remaining // 60)
-                            secs = int(remaining % 60)
-                            text = f"Auto-resume: {mins:02d}:{secs:02d}"
-                            self.status_label.config(text=f"Status: Paused - {text}", fg="#FF9800")
-                            self.time_label.config(text="")
-                        else:
-                            # Paused without auto-resume or timer expired
-                            self.status_label.config(text="Status: Paused", fg="#FF9800")
-                            self.time_label.config(text="")
+        """Refresh the status line.  Runs on the Tk thread via `after`."""
+        if self._stopping.is_set():
+            return
+        try:
+            if self.root.winfo_exists():
+                if self.paused:
+                    remaining = self.get_time_until_auto_unpause()
+                    if remaining and remaining > 0:
+                        # Show auto-resume countdown
+                        mins = int(remaining // 60)
+                        secs = int(remaining % 60)
+                        text = f"Auto-resume: {mins:02d}:{secs:02d}"
+                        self.status_label.config(text=f"Status: Paused - {text}", fg="#FF9800")
+                        self.time_label.config(text="")
                     else:
-                        remaining = max(0, self.pop_up_every - (time.time() - self.last_popup_time))
-                        self.status_label.config(text="Status: Active", fg="#4CAF50")
-                        self.time_label.config(text=f"Next break: {int(remaining//60):02d}:{int(remaining%60):02d}")
-                time.sleep(0.5)
-            except: break
+                        # Paused without auto-resume or timer expired
+                        self.status_label.config(text="Status: Paused", fg="#FF9800")
+                        self.time_label.config(text="")
+                else:
+                    remaining = max(0, self._interval_seconds - (time.time() - self.last_popup_time))
+                    self.status_label.config(text="Status: Active", fg="#4CAF50")
+                    self.time_label.config(text=f"Next break: {int(remaining//60):02d}:{int(remaining%60):02d}")
+                self._update_peers_label()
+        except Exception:
+            return
+        try:
+            self.root.after(500, self._update_display)
+        except Exception:
+            pass
+
+    def _update_peers_label(self):
+        if self._sync is None or not self._sync_enabled:
+            self.peers_label.config(text="Peers: sync off", fg="#9e9e9e")
+            return
+        try:
+            peers = self._sync.online_peers()
+        except Exception:
+            return
+        if not peers:
+            self.peers_label.config(text="Peers: none online", fg="#9e9e9e")
+            return
+        names = ", ".join(f"{p['host']}{' (paused)' if p.get('paused') else ''}" for p in peers)
+        self.peers_label.config(text=f"Peers: {len(peers)} online · {names}", fg="#4CAF50")
 
     def _create_tray_image(self):
         """Create a simple eye icon for the system tray."""
@@ -425,6 +911,8 @@ class EyeRestApp:
         icon_image = self._create_tray_image()
         menu = pystray.Menu(
             pystray.MenuItem('Show', self.show_window, default=True),
+            pystray.MenuItem('Break now', self.break_now_from_tray),
+            pystray.MenuItem('Pause / Resume', self.toggle_pause_from_tray),
             pystray.MenuItem('Exit', self.quit_app)
         )
         self.tray_icon = pystray.Icon('eye_rest', icon_image, 'Eye Rest Reminder', menu)
@@ -442,9 +930,30 @@ class EyeRestApp:
 
     def quit_app(self, icon=None, item=None):
         """Cleanly exit the application."""
-        if self.tray_icon:
-            self.tray_icon.stop()
-        self.root.destroy()
+        self._stopping.set()
+        self._wake.set()
+        try:
+            self._stop_hotkeys()
+        except Exception:
+            pass
+        try:
+            if self._sync is not None:
+                self._sync.stop()
+        except Exception:
+            pass
+        try:
+            self._flush_settings()
+        except Exception:
+            pass
+        try:
+            if self.tray_icon:
+                self.tray_icon.stop()
+        except Exception:
+            pass
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
         import sys
         sys.exit(0)
 
@@ -488,8 +997,21 @@ class EyeRestApp:
 
     
 
-def main():
-    EyeRestApp()
+def main(argv=None):
+    """Entry point.
+
+    ``--no-sync``       start with LAN sync disabled (this machine only).
+    ``--listen-only``   never start automatic breaks; only show breaks that
+                        arrive from the network (plus manual ones).
+    """
+    import sys
+    argv = list(sys.argv[1:] if argv is None else argv)
+    kwargs = {}
+    if "--no-sync" in argv:
+        kwargs["sync_default"] = False
+    if "--listen-only" in argv:
+        kwargs["listen_only"] = True
+    EyeRestApp(**kwargs)
 
 
 if __name__ == "__main__":
