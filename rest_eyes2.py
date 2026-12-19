@@ -1,4 +1,5 @@
 import msvcrt
+import queue
 import threading
 import tkinter as tk
 from tkinter import ttk, messagebox
@@ -94,6 +95,14 @@ class EyeRestApp:
         # Absolute time.time() at which the running break ends.  Hotkey presses
         # during a break push it further into the future.
         self._break_deadline = 0.0
+
+        # Callables posted from background threads (sync, hotkey, tray, audio
+        # timers) for the Tk thread to run.  Tk is not thread-safe: calling
+        # root.after()/widget.config() from another thread can abort the
+        # process with "Tcl_AsyncDelete: async handler deleted by the wrong
+        # thread", so every cross-thread UI update goes through this queue and
+        # is drained by _update_display on the Tk thread.
+        self._ui_queue = queue.Queue()
 
         self._sync = None
         self._hk_stop = None
@@ -502,12 +511,39 @@ class EyeRestApp:
             if threading.current_thread() is threading.main_thread():
                 original_save()
                 return
-            try:
-                self.root.after(0, self._safe_save)
-            except Exception:
-                pass
+            self._post_ui(self._safe_save)
 
         manager.save_settings = save_on_ui_thread
+
+    def _post_ui(self, fn):
+        """Run ``fn`` on the Tk thread; safe to call from any thread.
+
+        Never call Tk (root.after, widget.config, ...) from a background
+        thread directly: Tcl aborts the process with "Tcl_AsyncDelete: async
+        handler deleted by the wrong thread" when the calling thread exits.
+        """
+        if threading.current_thread() is threading.main_thread():
+            try:
+                fn()
+            except Exception as e:
+                print(f"[ui] main-thread call failed: {e}")
+            return
+        try:
+            self._ui_queue.put(fn)
+        except Exception:
+            pass
+
+    def _drain_ui_queue(self):
+        """Run queued UI updates (called from _update_display on the Tk thread)."""
+        for _ in range(100):
+            try:
+                fn = self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                fn()
+            except Exception as e:
+                print(f"[ui] queued call failed: {e}")
 
     def _safe_save(self):
         try:
@@ -572,7 +608,7 @@ class EyeRestApp:
                 self._duplicate_instance = True
                 print(f"[sync] {detail}")
                 try:
-                    self.root.after(400, self._show_duplicate_warning)
+                    self._post_ui(lambda: self.root.after(400, self._show_duplicate_warning))
                 except Exception:
                     pass
         else:
@@ -706,7 +742,7 @@ class EyeRestApp:
         print(f"[hotkey] {message}")
         self._hotkey_conflict = combo
         try:
-            self.root.after(300, lambda: self._show_hotkey_conflict(message))
+            self._post_ui(lambda: self._show_hotkey_conflict(message))
         except Exception:
             pass
 
@@ -727,10 +763,7 @@ class EyeRestApp:
                 self.sync_status_label.config(text=text, fg="#FF9800")
             except Exception:
                 pass
-        try:
-            self.root.after(0, apply)
-        except Exception:
-            pass
+        self._post_ui(apply)
 
     def _manual_break_duration(self):
         """Length of one manual-break step (safe from any thread)."""
@@ -824,10 +857,10 @@ class EyeRestApp:
             self.auto_unpause_timer.cancel()
 
     def toggle_pause_from_tray(self):
-        self.root.after(0, self.toggle_pause)
+        self._post_ui(self.toggle_pause)
 
     def break_now_from_tray(self):
-        self.root.after(0, self.break_now)
+        self._post_ui(self.break_now)
 
     def open_stats(self):
         win = tk.Toplevel(self.root)
@@ -1094,6 +1127,9 @@ class EyeRestApp:
 
     def _update_display(self):
         """Refresh the status line.  Runs on the Tk thread via `after`."""
+        # Apply UI updates posted by background threads while we are here on
+        # the Tk thread (including a root.destroy() queued by tray Exit).
+        self._drain_ui_queue()
         if self._stopping.is_set():
             return
         try:
@@ -1166,7 +1202,7 @@ class EyeRestApp:
 
     def show_window(self, icon=None, item=None):
         """Restore the main window from the system tray."""
-        self.root.after(0, self._show_window)
+        self._post_ui(self._show_window)
 
     def _show_window(self):
         """Actually restore the window (called on main thread)."""
@@ -1196,12 +1232,17 @@ class EyeRestApp:
                 self.tray_icon.stop()
         except Exception:
             pass
-        try:
-            self.root.destroy()
-        except Exception:
-            pass
         import sys
-        sys.exit(0)
+        if threading.current_thread() is threading.main_thread():
+            try:
+                self.root.destroy()
+            except Exception:
+                pass
+            sys.exit(0)
+        # Called from the tray thread: destroying Tk from here would hit the
+        # same cross-thread Tcl crash, so hand it to the Tk thread; mainloop()
+        # then returns and the process exits normally.
+        self._post_ui(self.root.destroy)
 
     def on_closing(self):
         """Minimize to tray instead of closing."""
@@ -1296,10 +1337,7 @@ class EyeRestApp:
                 self.audio_label.config(text=text, fg=color)
             except Exception:
                 pass
-        try:
-            self.root.after(0, apply)
-        except Exception:
-            pass
+        self._post_ui(apply)
 
     def _detect_audio_now(self):
         programs = self.get_playing_audio_programs()
