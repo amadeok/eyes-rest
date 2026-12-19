@@ -618,9 +618,14 @@ class EyeRestApp:
         """Network thread: queue a break, never touch Tk from here."""
         if self.paused:
             print(f"[sync] ignoring break from {host} (paused)")
+            self._schedule_status(f"🌐 Break from {host} ignored (paused)")
             return
         if self.request_break(duration, "remote", break_id):
             print(f"[sync] break from {host}: {duration:.0f}s")
+            self._schedule_status(f"🌐 Break from {host} ({duration:.0f}s)")
+        else:
+            print(f"[sync] break from {host} dropped: another break is active/pending")
+            self._schedule_status(f"🌐 Break from {host} dropped (one is already running)")
 
     def _on_remote_end(self, break_id):
         # Read by the main loop while an overlay is showing.
@@ -632,16 +637,22 @@ class EyeRestApp:
         """Network thread: another PC lengthened a break by ``seconds``."""
         if not break_id or seconds <= 0:
             return
+        applied = False
         with self._break_lock:
             if self._break_active and break_id == self._current_break_id:
                 self._break_deadline += seconds
                 if self._current_break:
                     self._current_break["until"] = self._break_deadline
                 self.total_break_time += seconds
+                applied = True
             elif self._pending_break is not None:
                 duration, kind, pending_id = self._pending_break
                 if pending_id == break_id:
                     self._pending_break = (duration + seconds, kind, pending_id)
+                    applied = True
+        if applied:
+            print(f"[sync] break extended by {seconds:.0f}s")
+            self._schedule_status(f"🌐 Break extended by {seconds:.0f}s")
 
     # --------------------------------------------------------------- hotkeys
 
