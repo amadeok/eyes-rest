@@ -1,14 +1,13 @@
-pyautogui 
-pywin32  
-keyboard 
+pyautogui
+pywin32
+keyboard
 pynput
-pywinstyles
 pycaw
-pystray
-pillow
 pygetwindow
 screeninfo
 loge2
 pyutmisc
-settingsManager
 websockets
+skia-python
+glfw
+agentguikit @ git+https://github.com/amadeok/skia_gui_kit.git@feat/extract-shared-modules

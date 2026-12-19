@@ -9,7 +9,6 @@ import socket
 import sys
 import tempfile
 import time
-import tkinter as tk
 
 _settings = os.path.join(tempfile.gettempdir(), f"eye_rest_test_overlay_{os.getpid()}.json")
 if os.path.exists(_settings):
@@ -37,21 +36,11 @@ def free_port():
 
 
 def main():
-    original_mainloop = tk.Tk.mainloop
-
-    def fake_mainloop(self, *args, **kwargs):
-        self.after(30_000, self.quit)
-        original_mainloop(self, *args, **kwargs)
-
-    tk.Tk.mainloop = fake_mainloop
-
-    app = rest_eyes2.EyeRestApp(listen_only=True, sync_default=False)
+    app = rest_eyes2.EyeRestApp(listen_only=True, sync_default=False,
+                                background=True)
 
     def pump(seconds):
-        end = time.time() + seconds
-        while time.time() < end:
-            app.root.update()
-            time.sleep(0.02)
+        time.sleep(seconds)
 
     # Real overlay, input blocking off so the test cannot lock the machine.
     app.block_var.set(False)
@@ -70,21 +59,16 @@ def main():
     check("stats counted the break", app.popup_count == 1, f"count={app.popup_count}")
     check("rest time accumulated", app.total_break_time == 2.0, f"{app.total_break_time}")
 
-    # Tk must still be healthy after creating/destroying overlay roots.
-    try:
-        app.root.update()
-        healthy = True
-    except Exception as e:
-        healthy = False
-        print(f"    tk error: {e}")
-    check("tk still healthy", healthy)
+    # The UI loop must still be healthy after creating/destroying overlays.
+    check("ui still healthy", app.ui_healthy())
 
-    # A second break must work too (roots are recreated each time).
+    # A second break must work too (windows are recreated each time).
     app.request_break(1.0, "remote")
     pump(2.5)
     check("second break works", app.popup_count == 2, f"count={app.popup_count}")
 
     app.quit_app()
+    app.wait_closed(5)
 
     print()
     if failures:

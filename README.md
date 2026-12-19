@@ -15,8 +15,8 @@ monitor next to you goes black at the same moment as your main screen.
 * Breaks are de-duplicated by id, so a break never stacks or fires twice.
 * A PC that boots in the middle of a break joins it for the remaining seconds.
 
-Both machines run the same app; nothing needs to be installed beyond the
-existing requirements (the network layer is stdlib only).
+Both machines run the same app; install the packages in `requirements.txt`
+(the network layer itself is stdlib only).
 
 ### Hotkey
 
@@ -32,7 +32,10 @@ break is already showing extend it; presses made while it is queued lengthen
 the queued break. Extensions are broadcast over the LAN too, so every PC in the
 sync group keeps showing the break for the same (longer) time.
 
-There is also **⏱️ Break now** in the window and in the tray menu.
+There is also **Break now** in the window and in the tray menu. The tray menu
+offers Show/Hide, Break now, Pause / Resume and Quit; closing the main window
+hides it to the tray. The UI is built with `agentguikit` (Skia) instead of
+tkinter, and settings stay in the same `settings.json` format.
 
 ### Settings
 
@@ -97,7 +100,7 @@ and the popup interval field is disabled.
 ### Troubleshooting
 
 * **"UDP port 50505 is already in use"** / **"already running?" popup** — another
-  instance is running. Close it (tray icon → Exit). Windows would otherwise let
+  instance is running. Close it (tray icon → Quit). Windows would otherwise let
   the stale copy swallow every packet, and the second copy cannot register the
   hotkey either.
 * **Hotkey does nothing** — either another instance already owns it (the popup

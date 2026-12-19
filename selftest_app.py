@@ -9,7 +9,6 @@ import socket
 import sys
 import tempfile
 import time
-import tkinter as tk
 
 # Fresh settings file per run (see selftest_hotkey_reload.py for the reason).
 _settings = os.path.join(tempfile.gettempdir(), f"eye_rest_test_app_{os.getpid()}.json")
@@ -43,15 +42,9 @@ def main():
     port = free_port()
     shown = []
 
-    original_mainloop = tk.Tk.mainloop
-
-    def fake_mainloop(self, *args, **kwargs):
-        self.after(60_000, self.quit)
-        original_mainloop(self, *args, **kwargs)
-
-    tk.Tk.mainloop = fake_mainloop
-
-    app = rest_eyes2.EyeRestApp(listen_only=True)
+    # background=True runs the agentguikit window loop in a background thread
+    # so this test can drive the app's Python API directly.
+    app = rest_eyes2.EyeRestApp(listen_only=True, background=True)
 
     # Replace the real overlay with a recorder.
     def fake_show_popup(window, duration=None, block_input=None):
@@ -77,11 +70,8 @@ def main():
     check("sync node started", node.running(), node.last_error)
 
     def pump(seconds):
-        """Run the Tk event loop so `after` callbacks and the UI thread work."""
-        end = time.time() + seconds
-        while time.time() < end:
-            app.root.update()
-            time.sleep(0.02)
+        """Let the background scheduler/sync/UI threads catch up."""
+        time.sleep(seconds)
 
     # 1) Manual break through the public button path.
     app.manual_duration_var.set(3)
@@ -146,6 +136,7 @@ def main():
     peer.stop()
     node.stop()
     app.quit_app()
+    app.wait_closed(5)
 
     print()
     if failures:

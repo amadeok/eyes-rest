@@ -9,7 +9,6 @@ import os
 import sys
 import tempfile
 import time
-import tkinter as tk
 
 _settings = os.path.join(tempfile.gettempdir(), f"eye_rest_test_lan_{os.getpid()}.json")
 if os.path.exists(_settings):
@@ -28,17 +27,10 @@ def check(name, condition, detail=""):
 
 
 def main():
-    # Do NOT enter the real Tk loop: the test drives it with root.update().
-    # (Calling the real mainloop here would block the constructor until the
-    # timeout and let the app's own scheduler run behind the test's back.)
-    def fake_mainloop(self, *args, **kwargs):
-        return None
-
-    tk.Tk.mainloop = fake_mainloop
-
     # listen_only: this test drives breaks from the network, so the local
     # scheduler must not fire its own (it would win and suppress the remote one).
-    app = rest_eyes2.EyeRestApp(sync_default=True, listen_only=True)
+    app = rest_eyes2.EyeRestApp(sync_default=True, listen_only=True,
+                                background=True)
     app.block_var.set(False)
     app.remote_block_var.set(False)
 
@@ -54,10 +46,7 @@ def main():
     app.show_popup = record_show
 
     def pump(seconds):
-        end = time.time() + seconds
-        while time.time() < end:
-            app.root.update()
-            time.sleep(0.02)
+        time.sleep(seconds)
 
     # Trace every break request so a lost request is visible.
     original_request = app.request_break
@@ -93,6 +82,7 @@ def main():
         check("remote break did not block input", shown[0][1] is False, f"{shown[0]}")
 
     app.quit_app()
+    app.wait_closed(5)
 
     print()
     if failures:

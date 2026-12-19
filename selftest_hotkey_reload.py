@@ -7,7 +7,6 @@ import os
 import sys
 import tempfile
 import time
-import tkinter as tk
 
 # Fresh settings file per run: a leftover one from a previous run would carry
 # the disabled hotkey / short durations and make the assertions meaningless.
@@ -57,9 +56,8 @@ def check(name, condition, detail=""):
 
 
 def main():
-    tk.Tk.mainloop = lambda self, *a, **k: None
-
-    app = rest_eyes2.EyeRestApp(listen_only=True, sync_default=False)
+    app = rest_eyes2.EyeRestApp(listen_only=True, sync_default=False,
+                                background=True)
     app.block_var.set(False)
     app.manual_duration_var.set(1)
 
@@ -78,10 +76,7 @@ def main():
     app.show_popup = lambda w, duration=None, block_input=None: shown.append(duration)
 
     def pump(seconds):
-        end = time.time() + seconds
-        while time.time() < end:
-            app.root.update()
-            time.sleep(0.02)
+        time.sleep(seconds)
 
     from loge2 import inject
 
@@ -117,6 +112,7 @@ def main():
     check("disabled hotkey does nothing", len(shown) == before, f"shown={len(shown)}")
 
     app.quit_app()
+    app.wait_closed(5)
 
     print()
     if failures:

@@ -8,7 +8,6 @@ import os
 import sys
 import tempfile
 import time
-import tkinter as tk
 
 _settings = os.path.join(tempfile.gettempdir(), f"eye_rest_test_hotkey_{os.getpid()}.json")
 if os.path.exists(_settings):
@@ -60,10 +59,8 @@ def check(name, condition, detail=""):
 
 
 def main():
-    # Do not enter the real Tk loop; the test drives it with root.update().
-    tk.Tk.mainloop = lambda self, *a, **k: None
-
-    app = rest_eyes2.EyeRestApp(listen_only=True, sync_default=False)
+    app = rest_eyes2.EyeRestApp(listen_only=True, sync_default=False,
+                                background=True)
     app.block_var.set(False)
     app.manual_duration_var.set(2)
 
@@ -85,10 +82,7 @@ def main():
     app.show_popup = record_show
 
     def pump(seconds):
-        end = time.time() + seconds
-        while time.time() < end:
-            app.root.update()
-            time.sleep(0.02)
+        time.sleep(seconds)
 
     pump(1.0)
     check("hotkey registered", app._hk_stop is not None and not app._hk_stop.is_set(),
@@ -110,6 +104,7 @@ def main():
     check("hotkey works repeatedly", len(shown) == 2, f"shown={len(shown)}")
 
     app.quit_app()
+    app.wait_closed(5)
 
     print()
     if failures:
