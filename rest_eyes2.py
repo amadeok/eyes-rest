@@ -37,26 +37,39 @@ def _settings_path_override():
 
 ICON_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "eye_rest_icon.png")
 
-VK_MEDIA_PLAY_PAUSE = 0xB3
-KEYEVENTF_EXTENDEDKEY = 0x0001
-KEYEVENTF_KEYUP = 0x0002
+WM_APPCOMMAND = 0x0319
+APPCOMMAND_MEDIA_PLAY_PAUSE = 14 << 16
+SMTO_ABORTIFHUNG = 0x0002
 
 
-def press_play_pause_media():
-    """Send the Play/Pause media key with its extended scan code.
+def press_play_pause_media(hwnd):
+    """Toggle play/pause for the media window ``hwnd``.
 
-    ``keyboard.press_and_release('play/pause media')`` drops the
-    ``KEYEVENTF_EXTENDEDKEY`` flag on Windows, and Chromium/Edge ignores the
-    resulting event.  Sending the VK with extended scan code 0x22 toggles the
-    browser's media playback (and any other app listening for media keys).
+    Synthetic media-key input (``keyboard.press_and_release('play/pause
+    media')`` or ``keybd_event(VK_MEDIA_PLAY_PAUSE)``) is ignored by
+    Chromium/Edge on Windows 11.  Sending ``WM_APPCOMMAND`` with
+    ``APPCOMMAND_MEDIA_PLAY_PAUSE`` straight to the window is what a hardware
+    media key ends up delivering to the foreground browser, and works for
+    Edge, Chrome and other media windows.
     """
-    user32 = ctypes.windll.user32
-    user32.keybd_event(VK_MEDIA_PLAY_PAUSE, 0x22, KEYEVENTF_EXTENDEDKEY, 0)
-    time.sleep(0.05)
-    user32.keybd_event(
-        VK_MEDIA_PLAY_PAUSE, 0x22,
-        KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, 0,
-    )
+    if not hwnd:
+        return False
+    try:
+        send = ctypes.windll.user32.SendMessageTimeoutW
+        send.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t,
+            ctypes.c_ssize_t, ctypes.c_uint, ctypes.c_uint,
+            ctypes.POINTER(ctypes.c_size_t),
+        ]
+        send.restype = ctypes.c_size_t
+        result = ctypes.c_size_t(0)
+        ok = send(ctypes.c_void_p(int(hwnd)), WM_APPCOMMAND, 0,
+                  APPCOMMAND_MEDIA_PLAY_PAUSE, SMTO_ABORTIFHUNG, 1000,
+                  ctypes.byref(result))
+        return bool(ok)
+    except Exception as e:
+        print(f"[media] could not send play/pause command: {e}")
+        return False
 
 SETTINGS_KEYS = (
     "ignore_procs", "block_var", "beep_var", "interval_var", "duration_var",
@@ -367,7 +380,7 @@ class EyeRestApp:
         self._gui = launch(
             self._make_main_app,
             title="Eye Rest Reminder",
-            mode="gpu_standalone",
+            mode="cpu",
             settings_key="eye-rest-7c1e",
             icon=icon,
             tray=True,
@@ -1267,7 +1280,8 @@ class EyeRestApp:
                       background="#000000", theme="dark")
             gui.open_window(app, "Eye Rest Break",
                             name=f"eye-rest-overlay-{idx}",
-                            decorated=False, position=(x, y), topmost=True)
+                            decorated=False, position=(x, y), topmost=True,
+                            no_activate=True)
             try:
                 app.gui.update("overlay_countdown", {"text": initial_text})
             except Exception:
@@ -1307,7 +1321,7 @@ class EyeRestApp:
 
             pre_hook, post_hook = self.HOOKS.get(found, (None, None))
             if pre_hook:
-                pre_hook()
+                pre_hook(window)
 
         try:
             from screeninfo import get_monitors
@@ -1897,13 +1911,13 @@ class EyeRestApp:
             return
         update_audio_label()
 
-    def media_prehook_action(self):
+    def media_prehook_action(self, window=None):
         programs = self.get_playing_audio_programs(self.ignore_procs)
         if programs:
             self.was_audio_playing = True
             self.audio_source = ", ".join(programs)
             self._set_audio_label("Pausing audio: " + self.audio_source, "#4CAF50")
-            press_play_pause_media()
+            press_play_pause_media(getattr(window, "_hWnd", None))
         else:
             self._set_audio_label("No audio playing", "#9e9e9e")
 
@@ -1916,7 +1930,7 @@ class EyeRestApp:
                 except Exception as e:
                     print(f"Error setting fore, {e}")
                 for _ in range(5):
-                    press_play_pause_media()
+                    press_play_pause_media(getattr(window, "_hWnd", None))
                     time.sleep(0.5)
                     if self.is_audio_playing(self.ignore_procs):
                         break
