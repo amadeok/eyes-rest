@@ -9,6 +9,7 @@ Messages are small JSON documents::
 
     {"v": 1, "t": "hello", "inst": "<per-process uuid>", "host": "PC-NAME"}
     {"v": 1, "t": "break", "id": "<uuid>", "dur": 20.0, "rem": 20.0, "kind": "auto"}
+    {"v": 1, "t": "extend", "id": "<uuid>", "add": 20.0, "eid": "<uuid>"}
     {"v": 1, "t": "end",   "id": "<uuid>"}
     {"v": 1, "t": "state", "paused": false, "rem": 312.0, "bid": null, "rem_break": 0.0}
 
@@ -76,12 +77,13 @@ class SyncNode:
     Tk widgets directly; hand work over to the UI thread instead.
     """
 
-    def __init__(self, on_break=None, on_end=None, state_provider=None,
+    def __init__(self, on_break=None, on_end=None, on_extend=None, state_provider=None,
                  group=DEFAULT_GROUP, port=DEFAULT_PORT, peers=(),
                  secret="", multicast=True, host=None, logger=print,
                  reuse_port=False):
         self.on_break = on_break
         self.on_end = on_end
+        self.on_extend = on_extend
         self.state_provider = state_provider
         self.group = group or DEFAULT_GROUP
         self.port = int(port)
@@ -214,6 +216,16 @@ class SyncNode:
         self._send("break", id=break_id, dur=duration, rem=duration, kind=kind)
         return break_id
 
+    def announce_extend(self, break_id, seconds):
+        """Tell peers that the running break lasts ``seconds`` longer.
+
+        ``eid`` makes the packet idempotent: with both multicast and unicast
+        peers configured the same PC can receive it twice.
+        """
+        seconds = max(0.0, float(seconds or 0))
+        if break_id and seconds > 0:
+            self._send("extend", id=break_id, add=seconds, eid=uuid.uuid4().hex)
+
     def announce_end(self, break_id):
         if break_id:
             self._send("end", id=break_id)
@@ -302,6 +314,16 @@ class SyncNode:
             if self.on_break:
                 self.on_break(float(remaining), str(message.get("kind") or "remote"),
                               break_id, peer["host"])
+
+        elif kind == "extend":
+            break_id = str(message.get("id") or "")
+            ext_id = str(message.get("eid") or "")
+            if not break_id or not ext_id or self._is_seen("ext:" + ext_id):
+                return
+            self._mark_seen("ext:" + ext_id)
+            extra = _num(message.get("add"), 0.0)
+            if extra and extra > 0 and self.on_extend:
+                self.on_extend(break_id, float(extra))
 
         elif kind == "end":
             break_id = str(message.get("id") or "")

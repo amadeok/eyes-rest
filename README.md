@@ -26,6 +26,12 @@ second break right after. Change it in the *Sync & Hotkey* section; press
 Enter or click away to re-register. If the combo is already taken by another
 program the status line says so.
 
+Each extra press adds one more step: press it twice and the break lasts
+2 × the manual duration, three times 3 ×, and so on. Presses made while the
+break is already showing extend it; presses made while it is queued lengthen
+the queued break. Extensions are broadcast over the LAN too, so every PC in the
+sync group keeps showing the break for the same (longer) time.
+
 There is also **⏱️ Break now** in the window and in the tray menu.
 
 ### Settings
@@ -41,6 +47,29 @@ Stored in `settings.json` next to the script:
 | `remote_block_var` | whether a break coming from another PC blocks input on this one |
 | `hotkey_var` / `hotkey_enabled_var` | manual break hotkey |
 | `manual_duration_var` | manual break length in seconds |
+| `ignore_procs` | program names or command-line fragments whose audio is never paused |
+| `video_mode_var` | pause video tabs through video_control instead of the media key |
+
+### Audio and video during breaks
+
+The **Audio** box shows which program(s) are playing audio. Before a break the
+app sends the play/pause media key (for the media windows it knows about) and
+resumes afterwards. Audio from programs in the ignore list is skipped:
+
+* **Detect** refreshes the label with what is playing right now.
+* **Ignore list…** lets you add an entry by hand, remove selected entries, or
+  pick a detected program. The dialog lists every program playing audio with
+  its command line: you can ignore the whole program by name or just one
+  argument (for example a specific script path or `--mute-audio`). An entry
+  matches when it equals the program name or appears anywhere in its command
+  line, case-insensitively.
+
+Tick **Pause video tabs via video_control** for an alternative mode: instead of
+the media key, the app talks to the
+`F:\all\github\tampermonkey_scripts\video_control` server on
+`ws://127.0.0.1:34646`. It asks which browser tabs are playing, pauses exactly
+those tabs for the break, and resumes only those afterwards. The video_control
+app (or `python video_control_server.py`) must be running for this mode.
 
 ### Command line
 
@@ -53,6 +82,8 @@ python run_rest_eyes2.py --listen-only  # never start breaks by itself,
 
 ### Behaviour notes
 
+* The overlay shows the remaining break time in its bottom-right corner; it
+  updates live when the hotkey extends a break.
 * Pausing suppresses automatic breaks **and** ignores incoming remote breaks.
 * A remote break uses this PC's own `remote_block_var`, not its
   "Block input during break" setting.

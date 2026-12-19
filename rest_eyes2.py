@@ -24,6 +24,12 @@ import net_sync
 # POP_UP_DURATION = 20
 CHECK_INTERVAL = 1
 
+# WebSocket endpoint of the video_control server
+# (F:\all\github\tampermonkey_scripts\video_control).  The optional
+# "pause video tabs" mode talks to it so only the tabs that were actually
+# playing get paused and resumed.
+VIDEO_CONTROL_URL = "ws://127.0.0.1:34646"
+
 SETTINGS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "settings.json")
 
 
@@ -85,6 +91,9 @@ class EyeRestApp:
         self._wake = threading.Event()
         self._stopping = threading.Event()
         self._manual_duration = 20.0
+        # Absolute time.time() at which the running break ends.  Hotkey presses
+        # during a break push it further into the future.
+        self._break_deadline = 0.0
 
         self._sync = None
         self._hk_stop = None
@@ -93,10 +102,13 @@ class EyeRestApp:
         self.tray_icon = None
         self.was_audio_playing = False
         self.unpause_timer = None
+        self.audio_source = None
+        # Tabs paused by the video_control mode, as (client_id, title) pairs.
+        self._video_paused_clients = []
         
         self.root = tk.Tk()
         self.root.title("👁️ Eye Rest Reminder")
-        self.root.geometry("430x700")
+        self.root.geometry("430x780")
         self.root.configure(bg="#2b2b2b")
         self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
         
@@ -121,6 +133,9 @@ class EyeRestApp:
         self.hotkey_var = tk.StringVar(value="ctrl+alt+b")
         self.manual_duration_var = tk.IntVar(value=20)
 
+        # audio handling: media key (default) or the video_control server
+        self.video_mode_var = tk.BooleanVar(value=False)
+
         def task(*args): self.last_popup_time = time.time()
         self.interval_var.trace_add("write", task)
 
@@ -134,6 +149,7 @@ class EyeRestApp:
         self._interval_seconds = 600.0
         self._block_input_wanted = False
         self._beep_wanted = True
+        self._video_mode = False
 
         def sync_auto(*_):
             try: self._auto_duration = max(1.0, float(self.duration_var.get()))
@@ -163,6 +179,10 @@ class EyeRestApp:
             try: self._beep_wanted = bool(self.beep_var.get())
             except Exception: pass
 
+        def sync_video_mode(*_):
+            try: self._video_mode = bool(self.video_mode_var.get())
+            except Exception: pass
+
         self.duration_var.trace_add("write", sync_auto)
         self.manual_duration_var.trace_add("write", sync_manual)
         self.remote_block_var.trace_add("write", sync_remote_block)
@@ -170,14 +190,16 @@ class EyeRestApp:
         self.interval_var.trace_add("write", sync_interval)
         self.block_var.trace_add("write", sync_block)
         self.beep_var.trace_add("write", sync_beep)
+        self.video_mode_var.trace_add("write", sync_video_mode)
         sync_auto(); sync_manual(); sync_remote_block(); sync_enabled()
-        sync_interval(); sync_block(); sync_beep()
+        sync_interval(); sync_block(); sync_beep(); sync_video_mode()
 
         self.settings_man = settingsManager.SettingsManager(
             filename=_settings_path_override() or SETTINGS_PATH,
             defaults={"ignore_procs", "block_var", "beep_var", "interval_var", "duration_var", "resume_var",
                       "sync_var", "remote_block_var", "sync_group_var", "sync_port_var", "peer_ips_var",
-                      "sync_key_var", "hotkey_enabled_var", "hotkey_var", "manual_duration_var"},
+                      "sync_key_var", "hotkey_enabled_var", "hotkey_var", "manual_duration_var",
+                      "video_mode_var"},
             target=self)
         # Patch before loading: loading touches the Tk variables, which
         # schedules a debounced save, and that timer must already be the
@@ -338,6 +360,31 @@ class EyeRestApp:
                       bg=colors["bg"], fg=colors["fg"], selectcolor=colors["bg"]).grid(
                       row=4, column=0, columnspan=2, sticky="w", pady=2)
 
+        # ---------------------------------------------------------- audio
+        audio_frame = tk.LabelFrame(self.root, text="🎵 Audio", font=("Arial", 11, "bold"),
+                                    bg=colors["bg"], fg=colors["fg"], padx=15, pady=6)
+        audio_frame.pack(pady=6, fill="x", padx=20)
+        audio_frame.grid_columnconfigure(0, weight=1)
+
+        self.audio_label = tk.Label(audio_frame, text="🔇 No audio playing", font=("Arial", 9),
+                                    bg=colors["bg"], fg="#9e9e9e", anchor="w", justify="left",
+                                    wraplength=270)
+        self.audio_label.grid(row=0, column=0, sticky="w")
+
+        audio_buttons = tk.Frame(audio_frame, bg=colors["bg"])
+        audio_buttons.grid(row=0, column=1, sticky="e", padx=(8, 0))
+        tk.Button(audio_buttons, text="Detect", command=self._detect_audio_now,
+                  font=("Arial", 8), bg=colors["btn_bg"], fg=colors["fg"], padx=6).pack(side="left")
+        tk.Button(audio_buttons, text="Ignore list…", command=self.open_ignore_dialog,
+                  font=("Arial", 8), bg=colors["btn_bg"], fg=colors["fg"], padx=6).pack(
+                  side="left", padx=(6, 0))
+
+        tk.Checkbutton(audio_frame,
+                       text="Pause video tabs via video_control (instead of media key)",
+                       variable=self.video_mode_var, bg=colors["bg"], fg=colors["fg"],
+                       selectcolor=colors["bg"], anchor="w", justify="left").grid(
+                       row=1, column=0, columnspan=2, sticky="w", pady=(4, 0))
+
         # ---------------------------------------------------------- LAN sync
         sync_frame = tk.LabelFrame(self.root, text="🌐 Sync & Hotkey", font=("Arial", 11, "bold"),
                                    bg=colors["bg"], fg=colors["fg"], padx=15, pady=6)
@@ -412,7 +459,7 @@ class EyeRestApp:
         self.tips_label.pack(pady=4, fill="x", padx=20)
         
         # Version
-        tk.Label(self.root, text="v2.1", font=("Arial", 8), bg=colors["bg"], fg="gray").pack(side="bottom", pady=4)
+        tk.Label(self.root, text="v2.2", font=("Arial", 8), bg=colors["bg"], fg="gray").pack(side="bottom", pady=4)
         pywinstyles.apply_style( self.root, "dark")
 
     # ------------------------------------------------------------------ sync
@@ -482,6 +529,7 @@ class EyeRestApp:
         node = net_sync.SyncNode(
             on_break=self._on_remote_break,
             on_end=self._on_remote_end,
+            on_extend=self._on_remote_extend,
             state_provider=self._sync_state,
             group=str(self.sync_group_var.get() or net_sync.DEFAULT_GROUP).strip(),
             port=port,
@@ -556,6 +604,21 @@ class EyeRestApp:
         with self._break_lock:
             if break_id and break_id == self._current_break_id:
                 self._end_break_id = break_id
+
+    def _on_remote_extend(self, break_id, seconds):
+        """Network thread: another PC lengthened a break by ``seconds``."""
+        if not break_id or seconds <= 0:
+            return
+        with self._break_lock:
+            if self._break_active and break_id == self._current_break_id:
+                self._break_deadline += seconds
+                if self._current_break:
+                    self._current_break["until"] = self._break_deadline
+                self.total_break_time += seconds
+            elif self._pending_break is not None:
+                duration, kind, pending_id = self._pending_break
+                if pending_id == break_id:
+                    self._pending_break = (duration + seconds, kind, pending_id)
 
     # --------------------------------------------------------------- hotkeys
 
@@ -636,15 +699,47 @@ class EyeRestApp:
             pass
 
     def _manual_break_duration(self):
+        """Length of one manual-break step (safe from any thread)."""
         try:
-            value = float(self.manual_duration_var.get())
-            return max(1.0, value)
+            return max(1.0, float(self._manual_duration))
         except Exception:
-            return self._manual_duration
+            return 20.0
 
     def _hotkey_break_now(self):
-        """Hotkey thread: queue a manual break."""
-        self.request_break(self._manual_break_duration(), "manual")
+        """Hotkey thread: queue one more step of manual break time.
+
+        Every press adds ``manual_duration`` seconds to the break that is
+        running or about to run: press twice for 2x, three times for 3x, ...
+        """
+        step = self._manual_break_duration()
+        announce = None
+        with self._break_lock:
+            if self._break_active and self._break_deadline > time.time():
+                # A break is on screen: make it last longer.
+                self._break_deadline += step
+                if self._current_break:
+                    self._current_break["until"] = self._break_deadline
+                self.total_break_time += step
+                queued = self._break_deadline - time.time()
+                # Other PCs showing the same break must extend too.  This also
+                # works for a break that originated on another PC.
+                announce = (self._current_break_id, step)
+            elif self._pending_break is not None:
+                # A break is queued but has not started yet: lengthen it.
+                duration, kind, break_id = self._pending_break
+                self._pending_break = (duration + step, kind, break_id)
+                queued = duration + step
+            else:
+                # Nothing queued: start a new break with one step.
+                self._pending_break = (step, "manual", None)
+                self._wake.set()
+                queued = step
+        if announce and announce[0] and self._sync is not None:
+            try:
+                self._sync.announce_extend(*announce)
+            except Exception as e:
+                print(f"[sync] extend failed: {e}")
+        print(f"[break] hotkey step {step:.0f}s queued ({queued:.0f}s)")
 
     def break_now(self):
         self.request_break(self._manual_break_duration(), "manual")
@@ -737,6 +832,18 @@ class EyeRestApp:
         y = (self.root.winfo_screenheight() - self.root.winfo_height()) // 2
         self.root.geometry(f"+{x}+{y}")
 
+    @staticmethod
+    def _format_remaining(seconds):
+        """Compact remaining-time text: 45s, 4:05, 1:02:03."""
+        seconds = max(0, int(seconds))
+        if seconds < 60:
+            return f"{seconds}s"
+        minutes, seconds = divmod(seconds, 60)
+        if minutes < 60:
+            return f"{minutes}:{seconds:02d}"
+        hours, minutes = divmod(minutes, 60)
+        return f"{hours}:{minutes:02d}:{seconds:02d}"
+
     def show_popup(self, window, duration=None, block_input=None):
         found = None
         self.popup_shown.set()
@@ -744,22 +851,30 @@ class EyeRestApp:
             block_input = self._block_input_wanted
         if duration is None:
             duration = self._auto_duration
-        title = getattr(window, "title", None) or ""
-        if title:
-            for k in self.HOOKS.keys():
-                try:
-                    target = title.lower() if ".exe" not in k else exe_path_str(window._hWnd)
-                    if k.lower() in target:
-                        found = k
-                        break
-                except: pass
-        
-        pre_hook, post_hook = self.HOOKS.get(found, (None, None))
-        if pre_hook:
-            pre_hook()
+        # The video_control mode replaces the media-key hook: it pauses exactly
+        # the browser tabs that were playing and resumes them afterwards.
+        video_mode = self._video_mode
+        pre_hook = post_hook = None
+        if video_mode:
+            self.video_prehook_action()
+        else:
+            title = getattr(window, "title", None) or ""
+            if title:
+                for k in self.HOOKS.keys():
+                    try:
+                        target = title.lower() if ".exe" not in k else exe_path_str(window._hWnd)
+                        if k.lower() in target:
+                            found = k
+                            break
+                    except: pass
+
+            pre_hook, post_hook = self.HOOKS.get(found, (None, None))
+            if pre_hook:
+                pre_hook()
         
         from screeninfo import get_monitors
         roots = []
+        countdown_labels = []
         closed_by_user = False
         start_time = time.time()
         
@@ -781,6 +896,11 @@ class EyeRestApp:
             root.overrideredirect(True)
             tk.Label(root, text=".", font=("Helvetica", 32, "bold"), fg="#999999", bg="black"
                     ).pack(expand=True)
+            # Small remaining-time text in the bottom-right corner.
+            countdown = tk.Label(root, text="", font=("Arial", 10), fg="#777777", bg="black",
+                                 anchor="e")
+            countdown.place(relx=1.0, rely=1.0, anchor="se", x=-14, y=-10)
+            countdown_labels.append(countdown)
             roots.append(root)
         
         if block_input:
@@ -797,8 +917,20 @@ class EyeRestApp:
         cancel_keys = ("esc", "alt")
         held_at_start = {key for key in cancel_keys if is_key_pressed(key)}
 
+        last_countdown_text = None
         try:
-            while not closed_by_user and (time.time() - start_time) < duration:
+            while not closed_by_user:
+                # Re-read every tick: a hotkey press during the break extends it.
+                deadline = self._break_deadline or (start_time + duration)
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    break
+                countdown_text = self._format_remaining(remaining)
+                if countdown_text != last_countdown_text:
+                    last_countdown_text = countdown_text
+                    for label in countdown_labels:
+                        try: label.config(text=countdown_text)
+                        except: pass
                 # A peer that owns this break may end it early.
                 if self._end_break_id and self._end_break_id == self._current_break_id:
                     print("break ended by peer")
@@ -823,7 +955,9 @@ class EyeRestApp:
             self.popup_shown.clear()
             if block_input:
                 self.unblock_input()
-            if not closed_by_user and post_hook and window is not None:
+            if video_mode:
+                self.video_posthook_action()
+            elif not closed_by_user and post_hook and window is not None:
                 post_hook(window)
             for root in roots:
                 try: root.destroy()
@@ -835,6 +969,9 @@ class EyeRestApp:
             duration = max(1.0, float(duration))
         except Exception:
             duration = 20.0
+
+        with self._break_lock:
+            self._break_deadline = time.time() + duration
 
         broadcast = kind in ("auto", "manual")
         if broadcast and self._sync is not None:
@@ -856,6 +993,8 @@ class EyeRestApp:
         except Exception as e:
             print(f"Error: {e}")
         finally:
+            with self._break_lock:
+                self._break_deadline = 0.0
             self._current_break = None
             self._current_break_id = None
             self._end_break_id = None
@@ -1025,21 +1164,262 @@ class EyeRestApp:
         self.root.withdraw()
 
 
-    def is_audio_playing(self, ignore_procs):
+    # ---------------------------------------------------------------- audio
+    @staticmethod
+    def _ignore_entry_matches(entry, name, cmdline):
+        """Does one ignore-list entry match this audio source?
 
-        pythoncom.CoInitialize()
-        sessions = AudioUtilities.GetAllSessions()
-        for session in sessions:
-            proc_name = session.Process.name() if session.Process and session.Process.name() else None
-            if proc_name not in ignore_procs and session.State == 1:
-                return proc_name
+        An entry can be a program name (``msedge.exe``) or any fragment of the
+        command line (``--mute-audio``, a URL, a script path...).  Matching is
+        case-insensitive.
+        """
+        entry = str(entry).strip().lower()
+        if not entry:
+            return False
+        if name and entry == name.lower():
+            return True
+        if cmdline and entry in " ".join(cmdline).lower():
+            return True
         return False
 
+    def get_playing_audio_sources(self, ignore_procs=None):
+        """Return active audio sources as ``{pid, name, cmdline}`` dicts.
+
+        ``ignore_procs`` defaults to the user-managed ignore list.  A source is
+        skipped when any entry matches its name or command line.  Each process
+        is reported once even when it owns several audio sessions (a browser
+        usually has one per tab).
+        """
+        if ignore_procs is None:
+            ignore_procs = self.ignore_procs
+        ignored = [str(p).strip() for p in (ignore_procs or []) if str(p).strip()]
+        sources = []
+        seen = set()
+        try:
+            pythoncom.CoInitialize()
+            sessions = AudioUtilities.GetAllSessions()
+        except Exception as e:
+            print(f"[audio] could not list audio sessions: {e}")
+            return sources
+        for session in sessions:
+            try:
+                if session.State != 1:
+                    continue
+                process = session.Process
+            except Exception:
+                continue
+            if process is None:
+                continue
+            try:
+                name = process.name()
+            except Exception:
+                name = None
+            if not name:
+                continue
+            try:
+                cmdline = list(process.cmdline())
+            except Exception:
+                cmdline = []
+            if any(self._ignore_entry_matches(entry, name, cmdline) for entry in ignored):
+                continue
+            try:
+                pid = process.pid
+            except Exception:
+                pid = None
+            key = (pid, name)
+            if key in seen:
+                continue
+            seen.add(key)
+            sources.append({"pid": pid, "name": name, "cmdline": cmdline})
+        return sources
+
+    def get_playing_audio_programs(self, ignore_procs=None):
+        """Return the distinct program names of the active audio sources."""
+        programs = []
+        for source in self.get_playing_audio_sources(ignore_procs):
+            if source["name"] not in programs:
+                programs.append(source["name"])
+        return programs
+
+    def is_audio_playing(self, ignore_procs):
+        programs = self.get_playing_audio_programs(ignore_procs)
+        return programs[0] if programs else False
+
+    def _set_audio_label(self, text, color="#9e9e9e"):
+        """Update the audio label from any thread."""
+        def apply():
+            try:
+                self.audio_label.config(text=text, fg=color)
+            except Exception:
+                pass
+        try:
+            self.root.after(0, apply)
+        except Exception:
+            pass
+
+    def _detect_audio_now(self):
+        programs = self.get_playing_audio_programs()
+        if programs:
+            self._set_audio_label("🔊 Playing: " + ", ".join(programs), "#4CAF50")
+        else:
+            self._set_audio_label("🔇 No audio playing", "#9e9e9e")
+
+    def _save_ignore_list(self):
+        try:
+            self.settings_man.save_settings()
+        except Exception as e:
+            print(f"[audio] could not save ignore list: {e}")
+
+    def open_ignore_dialog(self):
+        colors = {"bg": "#2b2b2b", "fg": "#ffffff", "btn_bg": "#3c3c3c", "entry_bg": "#3c3c3c"}
+        win = tk.Toplevel(self.root)
+        win.title("Audio programs")
+        win.geometry("500x680")
+        win.configure(bg=colors["bg"])
+        win.transient(self.root)
+
+        tk.Label(win, text="Ignored audio sources", font=("Arial", 11, "bold"),
+                 bg=colors["bg"], fg=colors["fg"]).pack(anchor="w", padx=12, pady=(10, 0))
+        tk.Label(win, text="An entry blocks a source when it matches the program name or any\n"
+                           "part of its command line (an argument, a path, a URL...).",
+                 font=("Arial", 8), bg=colors["bg"], fg="#9e9e9e", justify="left"
+                 ).pack(anchor="w", padx=12)
+
+        list_row = tk.Frame(win, bg=colors["bg"])
+        list_row.pack(fill="both", expand=True, padx=12, pady=6)
+        ignore_box = tk.Listbox(list_row, bg=colors["entry_bg"], fg=colors["fg"],
+                                selectbackground="#007acc", height=6, exportselection=False)
+        ignore_box.pack(side="left", fill="both", expand=True)
+        ignore_sb = tk.Scrollbar(list_row, command=ignore_box.yview)
+        ignore_sb.pack(side="right", fill="y")
+        ignore_box.configure(yscrollcommand=ignore_sb.set)
+
+        entry_row = tk.Frame(win, bg=colors["bg"])
+        entry_row.pack(fill="x", padx=12, pady=(0, 6))
+        entry_var = tk.StringVar()
+        tk.Entry(entry_row, textvariable=entry_var, bg=colors["entry_bg"], fg=colors["fg"]
+                 ).pack(side="left", fill="x", expand=True)
+
+        detected_head = tk.Frame(win, bg=colors["bg"])
+        detected_head.pack(fill="x", padx=12)
+        tk.Label(detected_head, text="Playing audio right now", font=("Arial", 10, "bold"),
+                 bg=colors["bg"], fg=colors["fg"]).pack(side="left")
+        detected_row = tk.Frame(win, bg=colors["bg"])
+        detected_row.pack(fill="both", expand=True, padx=12, pady=6)
+        detected_box = tk.Listbox(detected_row, bg=colors["entry_bg"], fg=colors["fg"],
+                                  selectbackground="#007acc", height=4, exportselection=False)
+        detected_box.pack(side="left", fill="both", expand=True)
+        detected_sb = tk.Scrollbar(detected_row, command=detected_box.yview)
+        detected_sb.pack(side="right", fill="y")
+        detected_box.configure(yscrollcommand=detected_sb.set)
+
+        tk.Label(win, text="Command line of the selected program (select an argument to ignore it)",
+                 font=("Arial", 9, "bold"), bg=colors["bg"], fg=colors["fg"], justify="left",
+                 wraplength=470).pack(anchor="w", padx=12)
+        args_row = tk.Frame(win, bg=colors["bg"])
+        args_row.pack(fill="both", expand=True, padx=12, pady=6)
+        args_box = tk.Listbox(args_row, bg=colors["entry_bg"], fg=colors["fg"],
+                              selectbackground="#007acc", height=5, exportselection=False)
+        args_box.pack(side="left", fill="both", expand=True)
+        args_sb = tk.Scrollbar(args_row, command=args_box.yview)
+        args_sb.pack(side="right", fill="y")
+        args_box.configure(yscrollcommand=args_sb.set)
+
+        sources = []
+
+        def refresh_ignore_box():
+            ignore_box.delete(0, "end")
+            for proc in self.ignore_procs:
+                ignore_box.insert("end", proc)
+
+        def refresh_detected():
+            detected_box.delete(0, "end")
+            args_box.delete(0, "end")
+            sources[:] = self.get_playing_audio_sources()
+            for source in sources:
+                detected_box.insert("end", f"{source['name']}  (pid {source['pid']})")
+            programs = []
+            for source in sources:
+                if source["name"] not in programs:
+                    programs.append(source["name"])
+            if programs:
+                self._set_audio_label("🔊 Playing: " + ", ".join(programs), "#4CAF50")
+            else:
+                self._set_audio_label("🔇 No audio playing", "#9e9e9e")
+
+        def show_selected_args(_event=None):
+            args_box.delete(0, "end")
+            selection = detected_box.curselection()
+            if not selection:
+                return
+            source = sources[selection[0]]
+            if source["cmdline"]:
+                for arg in source["cmdline"]:
+                    args_box.insert("end", arg)
+            else:
+                args_box.insert("end", "(command line not available)")
+
+        def add_ignore(name=None):
+            name = str(name if name is not None else entry_var.get()).strip()
+            if not name:
+                return
+            if any(name.lower() == str(existing).lower() for existing in self.ignore_procs):
+                return
+            self.ignore_procs.append(name)
+            entry_var.set("")
+            refresh_ignore_box()
+            self._save_ignore_list()
+
+        def remove_ignore():
+            for index in reversed(ignore_box.curselection()):
+                ignore_box.delete(index)
+                del self.ignore_procs[index]
+            self._save_ignore_list()
+
+        def ignore_detected_program():
+            for index in detected_box.curselection():
+                add_ignore(sources[index]["name"])
+
+        def ignore_detected_arg():
+            selection = args_box.curselection()
+            if not selection:
+                return
+            arg = args_box.get(selection[0])
+            if arg.startswith("("):
+                return
+            add_ignore(arg)
+
+        detected_box.bind("<<ListboxSelect>>", show_selected_args)
+
+        tk.Button(entry_row, text="Add", command=add_ignore, font=("Arial", 8),
+                  bg=colors["btn_bg"], fg=colors["fg"], padx=8).pack(side="left", padx=(6, 0))
+        tk.Button(entry_row, text="Remove selected", command=remove_ignore, font=("Arial", 8),
+                  bg=colors["btn_bg"], fg=colors["fg"], padx=8).pack(side="left", padx=(6, 0))
+        tk.Button(detected_head, text="Refresh", command=refresh_detected, font=("Arial", 8),
+                  bg=colors["btn_bg"], fg=colors["fg"], padx=8).pack(side="right")
+
+        action_row = tk.Frame(win, bg=colors["bg"])
+        action_row.pack(fill="x", padx=12)
+        tk.Button(action_row, text="Ignore program", command=ignore_detected_program,
+                  font=("Arial", 9), bg=colors["btn_bg"], fg=colors["fg"], padx=8).pack(side="left")
+        tk.Button(action_row, text="Ignore selected arg", command=ignore_detected_arg,
+                  font=("Arial", 9), bg=colors["btn_bg"], fg=colors["fg"], padx=8).pack(
+                  side="left", padx=(6, 0))
+        tk.Button(win, text="Close", command=win.destroy, font=("Arial", 9),
+                  bg=colors["btn_bg"], fg=colors["fg"], padx=8).pack(anchor="e", padx=12, pady=10)
+
+        refresh_ignore_box()
+        refresh_detected()
+
     def media_prehook_action(self):
-        program_playing_audio = self.is_audio_playing(self.ignore_procs)
-        if program_playing_audio:
+        programs = self.get_playing_audio_programs(self.ignore_procs)
+        if programs:
             self.was_audio_playing = True
+            self.audio_source = ", ".join(programs)
+            self._set_audio_label("⏸️ Pausing audio: " + self.audio_source, "#4CAF50")
             press_and_release('play/pause media')
+        else:
+            self._set_audio_label("🔇 No audio playing", "#9e9e9e")
 
     def media_posthook_action(self, window):
         def task():
@@ -1055,8 +1435,105 @@ class EyeRestApp:
                     if self.is_audio_playing(self.ignore_procs):
                         break
             self.was_audio_playing = False
+            programs = self.get_playing_audio_programs(self.ignore_procs)
+            if programs:
+                self._set_audio_label("🔊 Playing: " + ", ".join(programs), "#4CAF50")
+            else:
+                self._set_audio_label("🔇 No audio playing", "#9e9e9e")
         self.unpause_timer = threading.Timer(0.5, task)
         self.unpause_timer.start()
+
+    # -------------------------------------------------------- video control
+    def _video_control_call(self, message, expect, timeout=2.5):
+        """Send one message to the video_control server and return its reply."""
+        import asyncio
+        try:
+            import websockets
+        except Exception as e:
+            print(f"[video] websockets is not installed: {e}")
+            return None
+
+        async def run():
+            async with websockets.connect(VIDEO_CONTROL_URL, open_timeout=1.5,
+                                          close_timeout=0.5) as ws:
+                await ws.send(json.dumps(message))
+                deadline = time.monotonic() + timeout
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return None
+                    try:
+                        raw = await asyncio.wait_for(ws.recv(), remaining)
+                    except asyncio.TimeoutError:
+                        return None
+                    try:
+                        reply = json.loads(raw)
+                    except Exception:
+                        continue
+                    if reply.get("type") == expect:
+                        return reply
+
+        try:
+            return asyncio.run(run())
+        except Exception as e:
+            print(f"[video] video_control unavailable: {e}")
+            return None
+
+    def _video_control_clients(self):
+        reply = self._video_control_call({"type": "status_request"}, "status")
+        if not reply:
+            return None
+        return reply.get("clients") or []
+
+    def _video_control_command(self, action, target):
+        return self._video_control_call({
+            "type": "command",
+            "action": action,
+            "value": None,
+            "target": target,
+        }, "response")
+
+    def video_prehook_action(self):
+        """Pause exactly the browser tabs that were playing."""
+        self._video_paused_clients = []
+        clients = self._video_control_clients()
+        if clients is None:
+            self._set_audio_label("⚠️ video_control offline (or outdated server)", "#FF9800")
+            return
+        playing = [c for c in clients if c.get("playing")]
+        if not playing:
+            self._set_audio_label("🔇 video_control: no playing video", "#9e9e9e")
+            return
+        for client in playing:
+            cid = client.get("client_id")
+            if not cid:
+                continue
+            reply = self._video_control_command("pause", {"mode": "id", "id": cid})
+            if reply and reply.get("status") == "success":
+                self._video_paused_clients.append(
+                    (cid, client.get("title") or client.get("site") or cid))
+        if self._video_paused_clients:
+            names = ", ".join(title[:45] for _, title in self._video_paused_clients)
+            self._set_audio_label("⏸️ Paused video: " + names, "#4CAF50")
+        else:
+            self._set_audio_label("⚠️ could not pause video tabs", "#FF9800")
+
+    def video_posthook_action(self):
+        paused, self._video_paused_clients = self._video_paused_clients, []
+        if not paused:
+            return
+        threading.Thread(target=self._resume_videos, args=(paused,), daemon=True).start()
+
+    def _resume_videos(self, paused):
+        resumed = []
+        for cid, title in paused:
+            reply = self._video_control_command("play", {"mode": "id", "id": cid})
+            if reply and reply.get("status") == "success":
+                resumed.append(title[:45])
+        if resumed:
+            self._set_audio_label("▶️ Resumed video: " + ", ".join(resumed), "#4CAF50")
+        else:
+            self._set_audio_label("⚠️ could not resume video tabs", "#FF9800")
 
     
 

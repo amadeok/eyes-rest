@@ -67,6 +67,20 @@ def test_two_nodes(secret=""):
     time.sleep(0.4)
     check("duplicate id ignored", len(got_b) == 1, f"got {len(got_b)}")
 
+    # Extending a running break must reach the peer...
+    extended_b = []
+    b.on_extend = lambda bid, secs: extended_b.append((bid, secs))
+    a.announce_extend(break_id, 7)
+    time.sleep(0.4)
+    check("extend forwarded", extended_b == [(break_id, 7.0)], f"extended={extended_b}")
+
+    # ...and the same packet arriving twice (multicast + unicast) applies once.
+    a._send("extend", id=break_id, add=5, eid="same-eid")
+    a._send("extend", id=break_id, add=5, eid="same-eid")
+    time.sleep(0.4)
+    check("duplicate extend applied once",
+          extended_b == [(break_id, 7.0), (break_id, 5.0)], f"extended={extended_b}")
+
     a.announce_end(break_id)
     time.sleep(0.4)
     check("end forwarded", ended_b == [break_id], f"ended={ended_b}")

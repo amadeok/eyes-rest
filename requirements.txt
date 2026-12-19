@@ -11,3 +11,4 @@ screeninfo
 loge2
 pyutmisc
 settingsManager
+websockets
