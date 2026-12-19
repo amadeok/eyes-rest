@@ -49,6 +49,7 @@ Stored in `settings.json` next to the script:
 | `manual_duration_var` | manual break length in seconds |
 | `ignore_procs` | program names or command-line fragments whose audio is never paused |
 | `video_mode_var` | pause video tabs through video_control instead of the media key |
+| `listen_only_var` | mirror LAN breaks only (same as `--listen-only`) |
 
 ### Audio and video during breaks
 
@@ -79,6 +80,10 @@ python run_rest_eyes2.py --no-sync      # this PC only
 python run_rest_eyes2.py --listen-only  # never start breaks by itself,
                                         # only mirror breaks from the LAN
 ```
+
+`--listen-only` is also a checkbox in the *Sync & Hotkey* box, so the mode can
+be toggled at runtime. While it is on, the window shows **Status: Listen-only**
+and the popup interval field is disabled.
 
 ### Behaviour notes
 

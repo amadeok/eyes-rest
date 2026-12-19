@@ -136,6 +136,9 @@ class EyeRestApp:
         # audio handling: media key (default) or the video_control server
         self.video_mode_var = tk.BooleanVar(value=False)
 
+        # listen-only: mirror LAN breaks, never start one on this PC
+        self.listen_only_var = tk.BooleanVar(value=self.listen_only)
+
         def task(*args): self.last_popup_time = time.time()
         self.interval_var.trace_add("write", task)
 
@@ -183,6 +186,14 @@ class EyeRestApp:
             try: self._video_mode = bool(self.video_mode_var.get())
             except Exception: pass
 
+        def sync_listen_only(*_):
+            try: self.listen_only = bool(self.listen_only_var.get())
+            except Exception: pass
+            entry = getattr(self, "interval_entry", None)
+            if entry is not None:
+                try: entry.config(state="disabled" if self.listen_only else "normal")
+                except Exception: pass
+
         self.duration_var.trace_add("write", sync_auto)
         self.manual_duration_var.trace_add("write", sync_manual)
         self.remote_block_var.trace_add("write", sync_remote_block)
@@ -191,21 +202,25 @@ class EyeRestApp:
         self.block_var.trace_add("write", sync_block)
         self.beep_var.trace_add("write", sync_beep)
         self.video_mode_var.trace_add("write", sync_video_mode)
+        self.listen_only_var.trace_add("write", sync_listen_only)
         sync_auto(); sync_manual(); sync_remote_block(); sync_enabled()
-        sync_interval(); sync_block(); sync_beep(); sync_video_mode()
+        sync_interval(); sync_block(); sync_beep(); sync_video_mode(); sync_listen_only()
 
         self.settings_man = settingsManager.SettingsManager(
             filename=_settings_path_override() or SETTINGS_PATH,
             defaults={"ignore_procs", "block_var", "beep_var", "interval_var", "duration_var", "resume_var",
                       "sync_var", "remote_block_var", "sync_group_var", "sync_port_var", "peer_ips_var",
                       "sync_key_var", "hotkey_enabled_var", "hotkey_var", "manual_duration_var",
-                      "video_mode_var"},
+                      "video_mode_var", "listen_only_var"},
             target=self)
         # Patch before loading: loading touches the Tk variables, which
         # schedules a debounced save, and that timer must already be the
         # thread-safe version.
         self._install_threadsafe_save()
         self.settings_man.load_settings()
+        # The command-line flag always wins over the saved setting.
+        if listen_only:
+            self.listen_only_var.set(True)
         # Start the interval from "now": the old `- pop_up_every + 5` made the
         # app break 5 s after launch, which (now that breaks are broadcast)
         # would black out every PC on the LAN whenever the app was started.
@@ -247,8 +262,9 @@ class EyeRestApp:
         elif not self.sync_var.get():
             self._schedule_status("Sync disabled - breaks stay on this PC")
         else:
+            mode = " · listen-only" if self.listen_only else ""
             self._schedule_status(f"Listening on {net_sync.DEFAULT_GROUP}:{self.sync_port_var.get()}"
-                                  f" · hotkey {self.hotkey_var.get()}")
+                                  f" · hotkey {self.hotkey_var.get()}{mode}")
 
     
 
@@ -330,9 +346,11 @@ class EyeRestApp:
         tk.Label(settings_frame, text="Popup Interval (minutes):", font=("Arial", 10),
                 bg=colors["bg"], fg=colors["fg"]).grid(row=0, column=0, sticky="w", pady=3)
 
-        interval_entry = tk.Entry(settings_frame, textvariable=self.interval_var, width=10,
-                                  bg=colors["entry_bg"], fg=colors["fg"])
-        interval_entry.grid(row=0, column=1, padx=10, pady=3)
+        self.interval_entry = tk.Entry(settings_frame, textvariable=self.interval_var, width=10,
+                                       bg=colors["entry_bg"], fg=colors["fg"])
+        self.interval_entry.grid(row=0, column=1, padx=10, pady=3)
+        if self.listen_only:
+            self.interval_entry.config(state="disabled")
         
         # Popup Duration
         tk.Label(settings_frame, text="Popup Duration (seconds):", font=("Arial", 10),
@@ -430,9 +448,14 @@ class EyeRestApp:
         tk.Button(key_row, text="Apply", command=self._apply_sync_settings, font=("Arial", 8),
                   bg=colors["btn_bg"], fg=colors["fg"], padx=6).pack(side="left", padx=(6, 0))
 
+        tk.Checkbutton(sync_frame, text="Listen only (mirror LAN breaks, never start one here)",
+                       variable=self.listen_only_var, bg=colors["bg"], fg=colors["fg"],
+                       selectcolor=colors["bg"], anchor="w").grid(
+                       row=5, column=0, columnspan=2, sticky="w", pady=(4, 0))
+
         self.sync_status_label = tk.Label(sync_frame, text="", font=("Arial", 8),
                                           bg=colors["bg"], fg="#9e9e9e", anchor="w", justify="left")
-        self.sync_status_label.grid(row=5, column=0, columnspan=2, sticky="w", pady=(2, 0))
+        self.sync_status_label.grid(row=6, column=0, columnspan=2, sticky="w", pady=(2, 0))
         
         
         ttk.Separator(self.root, orient='horizontal').pack(fill='x', pady=6, padx=20)
@@ -828,8 +851,15 @@ class EyeRestApp:
 
     def center_window(self):
         self.root.update_idletasks()
-        x = (self.root.winfo_screenwidth() - self.root.winfo_width()) // 2
-        y = (self.root.winfo_screenheight() - self.root.winfo_height()) // 2
+        # Fit the content instead of clipping it in a fixed 780 px window, but
+        # never grow past the screen (small laptops keep a usable window).
+        width = min(max(self.root.winfo_reqwidth(), 430),
+                    self.root.winfo_screenwidth() - 40)
+        height = min(self.root.winfo_reqheight() + 8,
+                     self.root.winfo_screenheight() - 80)
+        self.root.geometry(f"{width}x{height}")
+        x = (self.root.winfo_screenwidth() - width) // 2
+        y = (self.root.winfo_screenheight() - height) // 2
         self.root.geometry(f"+{x}+{y}")
 
     @staticmethod
@@ -1070,6 +1100,9 @@ class EyeRestApp:
                         # Paused without auto-resume or timer expired
                         self.status_label.config(text="Status: Paused", fg="#FF9800")
                         self.time_label.config(text="")
+                elif self.listen_only:
+                    self.status_label.config(text="Status: Listen-only", fg="#2196F3")
+                    self.time_label.config(text="Mirroring breaks from the LAN")
                 else:
                     remaining = max(0, self._interval_seconds - (time.time() - self.last_popup_time))
                     self.status_label.config(text="Status: Active", fg="#4CAF50")
