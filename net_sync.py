@@ -275,8 +275,19 @@ class SyncNode:
                 data, address = sock.recvfrom(8192)
             except socket.timeout:
                 continue
-            except OSError:
-                return
+            except OSError as exc:
+                # On Windows an ICMP "port unreachable" answered to an earlier
+                # sendto (e.g. a configured peer that is currently offline or
+                # not started yet) surfaces here as WSAECONNRESET (10054).
+                # The socket is still valid, so keep listening: returning here
+                # used to kill the receiver thread for good and silently stop
+                # all incoming LAN breaks.
+                if self._stop.is_set() or self._sock is None:
+                    return
+                if debug:
+                    self.logger(f"[sync] recv error ignored: {exc}")
+                time.sleep(0.02)
+                continue
             if debug:
                 self.logger(f"[sync] raw <- {address[0]}: {data[:120]!r}")
             try:

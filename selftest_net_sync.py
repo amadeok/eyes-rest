@@ -136,6 +136,26 @@ def test_multicast():
     peer.stop()
 
 
+def test_rx_survives_unreachable_peer():
+    print("receiver survives an offline/unreachable peer")
+    port = free_port()
+    dead_port = free_port()
+    got = []
+    node = net_sync.SyncNode(on_break=lambda *a: got.append(a), multicast=False,
+                             port=port, peers=[f"127.0.0.1:{dead_port}"])
+    node.start()
+    time.sleep(0.8)  # the hello send to dead_port triggers ICMP port unreachable
+    sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    message = {"v": 1, "t": "break", "inst": "rawsender", "host": "raw",
+               "id": "raw-1", "dur": 2, "rem": 2, "kind": "manual"}
+    import json
+    sender.sendto(json.dumps(message).encode("utf-8"), ("127.0.0.1", port))
+    time.sleep(0.6)
+    sender.close()
+    check("break received after unreachable peer", len(got) == 1, f"got={got}")
+    node.stop()
+
+
 def test_late_join():
     print("late join via state heartbeat")
     port_a, port_b = free_port(), free_port()
@@ -158,6 +178,7 @@ def main():
     test_two_nodes()
     test_two_nodes(secret="s3cret")
     test_multicast()
+    test_rx_survives_unreachable_peer()
     test_late_join()
     print()
     if failures:
