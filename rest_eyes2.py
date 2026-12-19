@@ -1,3 +1,4 @@
+import ctypes
 import tempfile
 import threading
 import pygetwindow as gw
@@ -7,7 +8,6 @@ from pycaw.pycaw import AudioUtilities
 import winsound
 # import keyboard
 import loge2.bg_keyboard  as bg_keyboard
-from  keyboard import press_and_release
 from pyutmisc.processes.psutil_info import exe_path_str
 from pyutmisc.windows.foreground import force_foreground
 import net_sync
@@ -36,6 +36,27 @@ def _settings_path_override():
 
 
 ICON_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "eye_rest_icon.png")
+
+VK_MEDIA_PLAY_PAUSE = 0xB3
+KEYEVENTF_EXTENDEDKEY = 0x0001
+KEYEVENTF_KEYUP = 0x0002
+
+
+def press_play_pause_media():
+    """Send the Play/Pause media key with its extended scan code.
+
+    ``keyboard.press_and_release('play/pause media')`` drops the
+    ``KEYEVENTF_EXTENDEDKEY`` flag on Windows, and Chromium/Edge ignores the
+    resulting event.  Sending the VK with extended scan code 0x22 toggles the
+    browser's media playback (and any other app listening for media keys).
+    """
+    user32 = ctypes.windll.user32
+    user32.keybd_event(VK_MEDIA_PLAY_PAUSE, 0x22, KEYEVENTF_EXTENDEDKEY, 0)
+    time.sleep(0.05)
+    user32.keybd_event(
+        VK_MEDIA_PLAY_PAUSE, 0x22,
+        KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, 0,
+    )
 
 SETTINGS_KEYS = (
     "ignore_procs", "block_var", "beep_var", "interval_var", "duration_var",
@@ -1882,7 +1903,7 @@ class EyeRestApp:
             self.was_audio_playing = True
             self.audio_source = ", ".join(programs)
             self._set_audio_label("Pausing audio: " + self.audio_source, "#4CAF50")
-            press_and_release('play/pause media')
+            press_play_pause_media()
         else:
             self._set_audio_label("No audio playing", "#9e9e9e")
 
@@ -1895,7 +1916,7 @@ class EyeRestApp:
                 except Exception as e:
                     print(f"Error setting fore, {e}")
                 for _ in range(5):
-                    press_and_release('play/pause media')
+                    press_play_pause_media()
                     time.sleep(0.5)
                     if self.is_audio_playing(self.ignore_procs):
                         break
