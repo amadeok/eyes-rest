@@ -5,6 +5,10 @@ import pygetwindow as gw
 import time, json, os
 import pythoncom
 from pycaw.pycaw import AudioUtilities
+try:
+    from pycaw.pycaw import IAudioMeterInformation
+except Exception:
+    IAudioMeterInformation = None
 import winsound
 # import keyboard
 import loge2.bg_keyboard  as bg_keyboard
@@ -40,6 +44,10 @@ ICON_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "eye_rest_i
 WM_APPCOMMAND = 0x0319
 APPCOMMAND_MEDIA_PLAY_PAUSE = 14 << 16
 SMTO_ABORTIFHUNG = 0x0002
+# Audio sessions stay "Active" in Windows while a browser tab is paused, so
+# the active state alone is not proof that media is playing.  Require some
+# signal on the session meter when the meter is available.
+AUDIO_PEAK_THRESHOLD = 1e-5
 
 
 def press_play_pause_media(hwnd):
@@ -1611,6 +1619,40 @@ class EyeRestApp:
             return True
         return False
 
+    @staticmethod
+    def _audio_session_peak(session):
+        """Return the session's peak level, or ``None`` if unsupported."""
+        if IAudioMeterInformation is None:
+            return None
+        try:
+            ctl = getattr(session, "_ctl", None)
+            if ctl is None:
+                return None
+            meter = ctl.QueryInterface(IAudioMeterInformation)
+            return float(meter.GetPeakValue())
+        except Exception:
+            return None
+
+    @classmethod
+    def _audio_session_is_playing(cls, session):
+        """Whether this audio session is actually producing sound.
+
+        Windows keeps a paused browser tab's audio session in the Active state,
+        which used to make the media key toggle a paused video back to play.
+        Check the session meter (two samples, to tolerate a brief silent gap);
+        fall back to the Active state only when no meter is available.
+        """
+        peak = cls._audio_session_peak(session)
+        if peak is None:
+            return True
+        if peak > AUDIO_PEAK_THRESHOLD:
+            return True
+        time.sleep(0.02)
+        peak = cls._audio_session_peak(session)
+        if peak is None:
+            return True
+        return peak > AUDIO_PEAK_THRESHOLD
+
     def get_playing_audio_sources(self, ignore_procs=None):
         """Return active audio sources as ``{pid, name, cmdline}`` dicts.
 
@@ -1633,6 +1675,8 @@ class EyeRestApp:
         for session in sessions:
             try:
                 if session.State != 1:
+                    continue
+                if not self._audio_session_is_playing(session):
                     continue
                 process = session.Process
             except Exception:
@@ -1911,15 +1955,53 @@ class EyeRestApp:
             return
         update_audio_label()
 
+    def _window_matches_playing(self, window, programs):
+        """Whether the active window belongs to one of the playing programs.
+
+        Without this check a media key aimed at the active window toggles that
+        window even when the audio is coming from another app -- e.g. a paused
+        YouTube tab in Edge gets resumed because something else is playing.
+        """
+        names = [str(p).strip().lower() for p in (programs or []) if str(p).strip()]
+        if not names:
+            return False
+        exe = ""
+        try:
+            path = exe_path_str(getattr(window, "_hWnd", None))
+            if path:
+                exe = os.path.basename(str(path)).lower()
+        except Exception:
+            exe = ""
+        if exe and exe in names:
+            return True
+        # Some hooks (e.g. "- mpv") identify the window by its title rather
+        # than by the process name, so accept a title match on the program stem.
+        title = (getattr(window, "title", None) or "").lower()
+        for name in names:
+            stem = os.path.splitext(name)[0].lower()
+            if stem and (title == stem or stem in title):
+                return True
+        return False
+
     def media_prehook_action(self, window=None):
+        self.was_audio_playing = False
         programs = self.get_playing_audio_programs(self.ignore_procs)
-        if programs:
-            self.was_audio_playing = True
-            self.audio_source = ", ".join(programs)
-            self._set_audio_label("Pausing audio: " + self.audio_source, "#4CAF50")
-            press_play_pause_media(getattr(window, "_hWnd", None))
-        else:
+        if not programs:
             self._set_audio_label("No audio playing", "#9e9e9e")
+            return
+        hwnd = getattr(window, "_hWnd", None)
+        if not hwnd or not self._window_matches_playing(window, programs):
+            self._set_audio_label(
+                "Audio playing in another window: " + ", ".join(programs),
+                "#9e9e9e")
+            return
+        self.audio_source = ", ".join(programs)
+        if press_play_pause_media(hwnd):
+            self.was_audio_playing = True
+            self._set_audio_label("Pausing audio: " + self.audio_source, "#4CAF50")
+        else:
+            self._set_audio_label("Could not pause audio: " + self.audio_source,
+                                  "#FF9800")
 
     def media_posthook_action(self, window):
         def task():
